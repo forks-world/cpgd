@@ -1273,6 +1273,31 @@ server_stop_check(void *arg)
 	return stop_requested != 0;
 }
 
+/* Test-only capability mask file (CPGD_TEST_CAP_MASK_FILE): when set in the
+ * environment, each HELLO handshake reads an optional unsigned integer bitmask
+ * from that file and clears those PS_FRONTEND_CAP_* bits from the advertised
+ * frontend_capabilities.  Used by integration tests to exercise capability-gate
+ * refusal paths over the real wire protocol without restarting the daemon. */
+static const char *test_cap_mask_file = NULL;
+
+static uint32_t
+cpgd_effective_capabilities(uint32_t base_caps)
+{
+	FILE	   *fp;
+	char		buf[64];
+	unsigned long mask = 0;
+
+	if (test_cap_mask_file == NULL || test_cap_mask_file[0] == '\0')
+		return base_caps;
+	fp = fopen(test_cap_mask_file, "r");
+	if (fp == NULL)
+		return base_caps;
+	if (fgets(buf, sizeof(buf), fp) != NULL)
+		mask = strtoul(buf, NULL, 0);
+	fclose(fp);
+	return base_caps & ~(uint32_t) mask;
+}
+
 static void *
 connection_worker(void *arg)
 {
@@ -1308,18 +1333,20 @@ connection_worker(void *arg)
 				cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
 				break;
 
+			uint32_t	eff_caps = cpgd_effective_capabilities(daemon_hdr->frontend_capabilities);
+
 			memset(&resp, 0, sizeof(resp));
 			resp.wire_version = CPGD_WIRE_VERSION;
 			resp.protocol_version = daemon_hdr->version;
 			resp.page_size = daemon_hdr->page_size;
 			resp.io_unit = daemon_hdr->io_unit;
 			resp.nshards = daemon_hdr->nshards;
-			resp.frontend_capabilities = daemon_hdr->frontend_capabilities;
+			resp.frontend_capabilities = eff_caps;
 			resp.daemon_instance = daemon_hdr->daemon_instance;
 
 			if (!daemon_ready || req.wire_version != CPGD_WIRE_VERSION ||
 				(req.expected_page_size != 0 && req.expected_page_size != daemon_hdr->page_size) ||
-				(daemon_hdr->frontend_capabilities & req.required_caps) != req.required_caps)
+				(eff_caps & req.required_caps) != req.required_caps)
 				resp.status = PS_STATUS_ERROR;
 			else
 			{
@@ -2050,6 +2077,8 @@ main(int argc, char **argv)
 		else
 			ps_archive_progress_registry_close(&archive_progress_registry);
 	}
+
+	test_cap_mask_file = getenv("CPGD_TEST_CAP_MASK_FILE");
 
 	daemon_hdr->frontend_capabilities = PS_FRONTEND_CAP_WAL_VACUUM |
 		PS_FRONTEND_CAP_RELATION_INSPECTION |

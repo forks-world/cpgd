@@ -476,7 +476,6 @@ static PsChannel *cl_rpc_ch;
 static PsChannel *cl_canary_ch;
 static char cl_endpoint[128];
 static uint32_t cl_page_size;
-static uint32_t cl_nshards = 1;
 
 static void
 client_attach(const char *endpoint, uint32_t expect_page_size)
@@ -493,7 +492,7 @@ client_attach(const char *endpoint, uint32_t expect_page_size)
 	snprintf(cl_endpoint, sizeof(cl_endpoint), "%s", endpoint);
 	check(cl_client.page_size == expect_page_size,
 		  "header page_size=%u expected %u", cl_client.page_size, expect_page_size);
-	cl_nshards = cl_client.nshards ? cl_client.nshards : 1;
+	check(cl_client.nshards >= 1, "header nshards=%u", cl_client.nshards);
 	cl_page_size = cl_client.page_size;
 	if (!cl_rpc_ch)
 	{

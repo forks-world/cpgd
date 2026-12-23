@@ -133,7 +133,7 @@
 #define FIXTURE_XLP_SEG_SIZE (16u * 1024u * 1024u)
 #define FIXTURE_XLP_BLCKSZ_DEFAULT 8192u
 
-static void die(const char *message);
+static _Noreturn void die(const char *message);
 
 static uint32_t
 fixture_env_u32(const char *name, uint32_t fallback)

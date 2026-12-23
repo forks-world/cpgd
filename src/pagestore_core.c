@@ -311,7 +311,7 @@ static int verify_image_layer_refreshing(const PsLayerDesc *layer);
 static pthread_t gc_remote_thread;
 static PsLayerDesc gc_remote_candidate;
 static volatile int gc_remote_state; /* 0 idle, 1 running, 2 remote success, 3 failed */
-static uint64_t gc_remote_layer_cursor;
+static uint64_t gc_remote_layer_cursor __attribute__((unused));
 static uint32_t gc_remote_map_cursor;
 static struct timespec gc_remote_retry_at;
 static pthread_t evict_local_thread;
@@ -2549,7 +2549,7 @@ static __thread unsigned char shard_held_by_thread[MAX_SHARDS];
  * exempts this window instead of requiring recovery to take shard-wr on
  * every record it replays.
  */
-static int core_open_exclusive;
+static int core_open_exclusive __attribute__((unused));
 
 void
 ps_lock_shard_rd(uint32_t shard)

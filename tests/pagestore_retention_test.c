@@ -327,7 +327,7 @@ main(int argc, char **argv)
 	legacy.lsn = 80;
 	legacy.admission_seq = 1;
 	{
-		uint64_t before, after, stable;
+		uint64_t before = 0, after = 0, stable = 0;
 
 		check(ps_retention_epoch(&before) == 0 &&
 			  ps_retention_epoch(&stable) == 0 && before == stable,
