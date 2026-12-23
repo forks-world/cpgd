@@ -240,6 +240,15 @@ pagestore_wal_reclaim_core_test = executable('pagestore_wal_reclaim_core_test',
 )
 test('pagestore_wal_reclaim_core', pagestore_wal_reclaim_core_test, timeout: 120)
 
+pagestore_async_flusher_test = executable('pagestore_async_flusher_test',
+  files('tests/pagestore_async_flusher_test.c') + cpgd_core_sources,
+  include_directories: inc,
+  c_args: ['-DPAGESTORE_ASYNC_FLUSHER_TEST', '-DPAGESTORE_ASSERT_CHECKING'],
+  dependencies: [threads_dep],
+  install: false,
+)
+test('pagestore_async_flusher', pagestore_async_flusher_test, timeout: 120)
+
 # Focused component unit tests
 component_tests = [
   ['pagestore_layer_test', files('tests/pagestore_layer_test.c', 'src/pagestore_layer.c', 'src/pagestore_layer_store.c', 'src/pagestore_fault.c', 'src/pagestore_store_owner.c', 'src/pagestore_prune.c', 'src/pagestore_compaction_prune.c')],

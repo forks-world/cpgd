@@ -2302,6 +2302,7 @@ typedef struct Shard
 	uint64_t	imm_seg_off;	/* flush_watermark seg_off for imm_memtable */
 	int			imm_coverage_ok; /* !coverage_broken when imm_memtable froze */
 	int			imm_active;		/* 1 while flusher owns imm_memtable */
+	uint32_t	imm_drain_waiters; /* threads draining shard to lock shard_wr */
 	uint32_t	memtable_pages_approx; /* atomic approx count for budget wait */
 	uint32_t	id;					/* shard id [0..ps_nshards) this state belongs to */
 	int			cur_seg;			/* segment id for append cursor */
@@ -3118,6 +3119,15 @@ flush_memtable(Shard *s, uint32_t seg_id, uint64_t seg_off)
 {
 	int			rc;
 
+	/* Synchronous flush_memtable() must never run while an older frozen
+	 * imm_memtable is still in flight for this shard: doing so would publish
+	 * a newer flush_watermark ahead of the older frozen memtable. */
+	PS_ASSERT(__atomic_load_n(&s->imm_active, __ATOMIC_ACQUIRE) == 0);
+	if (__atomic_load_n(&s->imm_active, __ATOMIC_ACQUIRE) != 0)
+	{
+		s->coverage_broken = 1;
+		return -1;
+	}
 	if (!s->memtable || ps_memtable_count(s->memtable) == 0)
 		return 0;
 	rc = ps_memtable_flush(s->memtable, alloc_layer_id, record_layer, s);
@@ -3132,11 +3142,13 @@ flush_memtable(Shard *s, uint32_t seg_id, uint64_t seg_off)
 }
 
 /* ---------------- Async background memtable flusher ----------------
- * Lock order: lifecycle -> admission -> shard -> map -> flusher_lock.
+ * Lock order: lifecycle -> admission -> shard -> map -> flusher_lock ->
+ * lifecycle_turnstile (leaf mutex).
  * Phase A builds & seals image layers from an immutable memtable with ZERO
- * shard/map locks held; Phase B acquires shard_wr -> map_wr only for the short
- * manifest commit + watermark advance.  Burst writes automatically coalesce into
- * the next active memtable while Phase A runs in parallel.
+ * shard/map locks held; Phase B1 persists manifest updates under map_wr only;
+ * Phase B2 acquires shard_wr -> map_wr only for the short in-memory publish
+ * and memtable recycle/swap.  Burst writes automatically coalesce into the
+ * next active memtable while Phase A runs in parallel.
  */
 static pthread_mutex_t flusher_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t flusher_work_cond = PTHREAD_COND_INITIALIZER;
@@ -3145,6 +3157,14 @@ static pthread_t flusher_thread;
 static int	flusher_running;
 static int	flusher_stop;
 static int	flusher_drain_waiters;
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+static PsAsyncFlusherHook flusher_before_phase_a_hook;
+static void *flusher_before_phase_a_arg;
+static PsAsyncFlusherHook flusher_before_phase_b2_hook;
+static void *flusher_before_phase_b2_arg;
+static PsAsyncFlusherHook flusher_drain_before_shard_lock_hook;
+static void *flusher_drain_before_shard_lock_arg;
+#endif
 
 static void *
 memtable_flusher_worker(void *arg)
@@ -3166,6 +3186,11 @@ memtable_flusher_worker(void *arg)
 		int			wm_committed = 0;
 		uint32_t	wm_seg_id = 0;
 		uint64_t	wm_seg_off = 0;
+		int			released_imm = 0;
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		PsAsyncFlusherHook hook_fn = NULL;
+		void	   *hook_arg = NULL;
+#endif
 
 		pthread_mutex_lock(&flusher_lock);
 		for (;;)
@@ -3186,14 +3211,28 @@ memtable_flusher_worker(void *arg)
 				break;
 			pthread_cond_wait(&flusher_work_cond, &flusher_lock);
 		}
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		if (target != NULL)
+		{
+			hook_fn = flusher_before_phase_a_hook;
+			hook_arg = flusher_before_phase_a_arg;
+		}
+#endif
 		pthread_mutex_unlock(&flusher_lock);
 
 		if (target == NULL)
 			break;
 
-		/* Hold lifecycle read lock across Phase A + Phase B so destructive
-		 * lifecycle transitions (e.g. BEGIN_DELETE) serialize cleanly. */
-		ps_lifecycle_read_lock();
+		/* Adopt the lifecycle-read reservation transferred at imm_active
+		 * 0 -> 1 handoff (or carried across a chain-swap).  Taking
+		 * ps_lifecycle_read_lock() here would 3-way deadlock when a lifecycle
+		 * reader waits in drain/budget-wait while a lifecycle writer queues
+		 * on lifecycle_turnstile. */
+		ps_lifecycle_read_adopt_reserved();
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		if (hook_fn != NULL)
+			hook_fn(target->id, hook_arg);
+#endif
 		build_rc = ps_memtable_build_layers(mt, alloc_layer_id, target,
 											&descs, &ndescs);
 
@@ -3243,6 +3282,15 @@ memtable_flusher_worker(void *arg)
 
 		ps_memtable_clear(mt);
 
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		pthread_mutex_lock(&flusher_lock);
+		hook_fn = flusher_before_phase_b2_hook;
+		hook_arg = flusher_before_phase_b2_arg;
+		pthread_mutex_unlock(&flusher_lock);
+		if (hook_fn != NULL)
+			hook_fn(target->id, hook_arg);
+#endif
+
 		/* Phase B2: brief in-memory publish + memtable recycle/swap under
 		 * canonical shard_wr -> map_wr lock order (zero disk I/O). */
 		ps_lock_shard_wr(target->id);
@@ -3254,10 +3302,13 @@ memtable_flusher_worker(void *arg)
 		ps_unlock_map();
 
 		pthread_mutex_lock(&flusher_lock);
-		if (!flusher_stop && flusher_drain_waiters == 0 &&
+		if (commit_rc == 0 && !flusher_stop &&
+			flusher_drain_waiters == 0 && target->imm_drain_waiters == 0 &&
 			!ps_manifest_poisoned() &&
 			target->memtable != NULL && ps_memtable_full(target->memtable))
 		{
+			/* Chain-swap (imm_active stays 1 -> 1): existing lifecycle-read
+			 * reservation transfers directly to the next flush of target. */
 			target->imm_memtable = target->memtable;
 			target->imm_seg_id = (uint32_t) target->cur_seg;
 			target->imm_seg_off = target->cur_off;
@@ -3274,12 +3325,14 @@ memtable_flusher_worker(void *arg)
 				target->spare_memtable = mt;
 			else
 				ps_memtable_destroy(mt);
+			released_imm = 1;
 			pthread_cond_broadcast(&flusher_done_cond);
 		}
 		pthread_mutex_unlock(&flusher_lock);
 
 		ps_unlock_shard(target->id);
-		ps_lifecycle_read_unlock();
+		if (released_imm)
+			ps_lifecycle_read_release_reserved();
 	}
 	return NULL;
 }
@@ -3293,9 +3346,9 @@ ps_flusher_start(void)
 	flusher_stop = 0;
 	flusher_drain_waiters = 0;
 	if (pthread_create(&flusher_thread, NULL, memtable_flusher_worker, NULL) == 0)
-		flusher_running = 1;
+		__atomic_store_n(&flusher_running, 1, __ATOMIC_RELEASE);
 	else
-		flusher_running = 0;
+		__atomic_store_n(&flusher_running, 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&flusher_lock);
 }
 
@@ -3318,13 +3371,14 @@ ps_flusher_stop_and_join(void)
 	{
 		pthread_join(flusher_thread, NULL);
 		pthread_mutex_lock(&flusher_lock);
-		flusher_running = 0;
+		__atomic_store_n(&flusher_running, 0, __ATOMIC_RELEASE);
 		flusher_stop = 0;
+		pthread_cond_broadcast(&flusher_done_cond);
 		pthread_mutex_unlock(&flusher_lock);
 	}
 }
 
-static void
+static void __attribute__((unused))
 ps_flusher_drain_shard(uint32_t shard)
 {
 	if (!__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE) ||
@@ -3332,10 +3386,79 @@ ps_flusher_drain_shard(uint32_t shard)
 		return;
 	pthread_mutex_lock(&flusher_lock);
 	flusher_drain_waiters++;
-	while (flusher_running && !flusher_stop && g_shards[shard].imm_active)
+	while (flusher_running && g_shards[shard].imm_active)
 		pthread_cond_wait(&flusher_done_cond, &flusher_lock);
 	flusher_drain_waiters--;
 	pthread_mutex_unlock(&flusher_lock);
+}
+
+/*
+ * Drain any in-flight async flush for `shard` and return holding
+ * shard_wr(shard) with g_shards[shard].imm_active == 0 guaranteed.
+ *
+ * Holding imm_drain_waiters > 0 across unlock(flusher_lock) -> lock(shard_wr)
+ * prevents concurrent writers from starting a new async handoff before we
+ * acquire shard_wr, while letting them safely fall through to synchronous
+ * flush_memtable() under shard_wr (zero lock-order inversion or livelock).
+ *
+ * Returns 1 holding shard_wr(shard) with imm_active == 0, or 0 unlocked if
+ * imm_active is still nonzero after the flusher has stopped.
+ */
+static int
+ps_flusher_drain_and_lock_shard(uint32_t shard)
+{
+	Shard	   *s;
+
+	if (shard >= core_shards())
+		return 0;
+	if (!__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE))
+	{
+		ps_lock_shard_wr(shard);
+		if (__atomic_load_n(&g_shards[shard].imm_active, __ATOMIC_ACQUIRE) != 0)
+		{
+			ps_unlock_shard(shard);
+			return 0;
+		}
+		return 1;
+	}
+	s = &g_shards[shard];
+	for (;;)
+	{
+		int			still_active;
+		int			running;
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		PsAsyncFlusherHook hook_fn;
+		void	   *hook_arg;
+#endif
+
+		pthread_mutex_lock(&flusher_lock);
+		s->imm_drain_waiters++;
+		while (flusher_running && s->imm_active)
+			pthread_cond_wait(&flusher_done_cond, &flusher_lock);
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		hook_fn = flusher_drain_before_shard_lock_hook;
+		hook_arg = flusher_drain_before_shard_lock_arg;
+#endif
+		pthread_mutex_unlock(&flusher_lock);
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		if (hook_fn != NULL)
+			hook_fn(shard, hook_arg);
+#endif
+		ps_lock_shard_wr(shard);
+
+		pthread_mutex_lock(&flusher_lock);
+		s->imm_drain_waiters--;
+		still_active = s->imm_active;
+		running = flusher_running;
+		pthread_mutex_unlock(&flusher_lock);
+
+		if (!still_active)
+			return 1;
+		ps_unlock_shard(shard);
+		if (!running)
+			return 0;
+	}
 }
 
 static void
@@ -3351,7 +3474,7 @@ ps_flusher_drain_all(void)
 	{
 		int			busy = 0;
 
-		if (!flusher_running || flusher_stop)
+		if (!flusher_running)
 			break;
 		for (uint32_t sh = 0; sh < ns; sh++)
 			if (g_shards[sh].imm_active)
@@ -3397,55 +3520,70 @@ ps_shard_wait_memtable_budget(uint32_t shard)
 	pthread_mutex_unlock(&flusher_lock);
 }
 
-/* Caller holds shard_wr(s->id).  Hands off full memtable to the background
- * flusher in O(1) when async flushing is enabled, or flushes synchronously. */
+/* Caller holds shard_wr(s->id) and (when flusher_running) lifecycle-rd.
+ * Hands off a full memtable to the background flusher in O(1) when async
+ * flushing is enabled, or flushes synchronously when imm_active == 0. */
 static void
 maybe_flush_memtable_locked(Shard *s)
 {
 	if (!s->memtable || !ps_memtable_full(s->memtable))
 		return;
-	if (__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE) &&
-		!ps_manifest_poisoned())
+	if (__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE))
 	{
 		pthread_mutex_lock(&flusher_lock);
-		if (flusher_running && !flusher_stop)
+		if (s->imm_active)
 		{
-			if (!s->imm_active)
-			{
-				PsMemtable *next_mt = s->spare_memtable;
+			/* Background flusher owns imm_memtable (even during shutdown,
+			 * drain, or manifest poison).  NEVER fall through to synchronous
+			 * flush_memtable() while imm_active != 0, or the newer active
+			 * memtable's watermark would commit ahead of imm_memtable. */
+			pthread_mutex_unlock(&flusher_lock);
+			return;
+		}
+		if (ps_manifest_poisoned())
+		{
+			pthread_mutex_unlock(&flusher_lock);
+			return;
+		}
+		if (flusher_running && !flusher_stop && s->imm_drain_waiters == 0)
+		{
+			PsMemtable *next_mt = s->spare_memtable;
 
-				if (next_mt != NULL)
-					s->spare_memtable = NULL;
-				else
-					next_mt = ps_memtable_create(page_size,
-												 (uint32_t) flush_pages);
-				if (next_mt != NULL)
-				{
-					s->imm_memtable = s->memtable;
-					s->imm_seg_id = (uint32_t) s->cur_seg;
-					s->imm_seg_off = s->cur_off;
-					s->imm_coverage_ok = !s->coverage_broken;
-					__atomic_store_n(&s->imm_active, 1, __ATOMIC_RELEASE);
-					s->memtable = next_mt;
-					__atomic_store_n(&s->memtable_pages_approx, 0,
-									 __ATOMIC_RELEASE);
-					pthread_cond_signal(&flusher_work_cond);
-					pthread_mutex_unlock(&flusher_lock);
-					return;
-				}
-			}
+			if (next_mt != NULL)
+				s->spare_memtable = NULL;
 			else
 			{
-				/* Background flusher is busy with imm_memtable; keep staging
-				 * into s->memtable so writes never block on I/O and bursts
-				 * coalesce into larger layers automatically. */
+				uint32_t	thresh = ps_memtable_threshold(s->memtable);
+
+				next_mt = ps_memtable_create(page_size,
+											 thresh ? thresh : (uint32_t) flush_pages);
+			}
+			if (next_mt != NULL)
+			{
+				/* Reserve lifecycle-read ownership BEFORE publishing
+				 * imm_active = 1 / signaling flusher_work_cond so the worker
+				 * adopts an already-counted token.  Lock order
+				 * flusher_lock -> lifecycle_turnstile is safe (leaf mutex). */
+				ps_lifecycle_read_reserve();
+				s->imm_memtable = s->memtable;
+				s->imm_seg_id = (uint32_t) s->cur_seg;
+				s->imm_seg_off = s->cur_off;
+				s->imm_coverage_ok = !s->coverage_broken;
+				__atomic_store_n(&s->imm_active, 1, __ATOMIC_RELEASE);
+				s->memtable = next_mt;
+				__atomic_store_n(&s->memtable_pages_approx, 0,
+								 __ATOMIC_RELEASE);
+				pthread_cond_signal(&flusher_work_cond);
 				pthread_mutex_unlock(&flusher_lock);
 				return;
 			}
 		}
 		pthread_mutex_unlock(&flusher_lock);
 	}
-	/* Synchronous path (unit tests, flush_pages < 64, or OOM fallback). */
+	if (ps_manifest_poisoned())
+		return;
+	/* Synchronous path (unit tests, flush_pages < 64, drain-waiter exclusion,
+	 * flusher stopping with imm_active == 0, or OOM fallback). */
 	ps_lock_map_wr();
 	flush_memtable(s, (uint32_t) s->cur_seg, s->cur_off);
 	ps_unlock_map();
@@ -8758,15 +8896,18 @@ page_remove_compacted_versions(uint32_t timeline, const PsImgRec *recs,
 int
 ps_test_resize_empty_memtable(uint32_t shard, uint32_t threshold)
 {
-	PsMemtable *replacement, *old;
+	PsMemtable *replacement, *old, *old_spare = NULL;
 
 	if (shard >= core_shards() || threshold == 0)
 		return -1;
-	ps_flusher_drain_shard(shard);
 	replacement = ps_memtable_create(page_size, threshold);
 	if (replacement == NULL)
 		return -1;
-	ps_lock_shard_wr(shard);
+	if (!ps_flusher_drain_and_lock_shard(shard))
+	{
+		ps_memtable_destroy(replacement);
+		return -1;
+	}
 	old = g_shards[shard].memtable;
 	if (old == NULL || ps_memtable_count(old) != 0)
 	{
@@ -8774,9 +8915,14 @@ ps_test_resize_empty_memtable(uint32_t shard, uint32_t threshold)
 		ps_memtable_destroy(replacement);
 		return -1;
 	}
+	pthread_mutex_lock(&flusher_lock);
+	old_spare = g_shards[shard].spare_memtable;
+	g_shards[shard].spare_memtable = NULL;
 	g_shards[shard].memtable = replacement;
+	pthread_mutex_unlock(&flusher_lock);
 	ps_unlock_shard(shard);
 	ps_memtable_destroy(old);
+	ps_memtable_destroy(old_spare);
 	return 0;
 }
 
@@ -19759,7 +19905,8 @@ timeline_delete_publish_one(int *proof_pending)
 	 * retries publication. */
 	if (__atomic_load_n(&gc_remote_state, __ATOMIC_ACQUIRE) == 1 ||
 		__atomic_load_n(&tier_upload_state, __ATOMIC_ACQUIRE) == 1 ||
-		__atomic_load_n(&evict_local_state, __ATOMIC_ACQUIRE) == 1)
+		__atomic_load_n(&evict_local_state, __ATOMIC_ACQUIRE) == 1 ||
+		ps_flusher_any_active())
 		return 0;
 
 	if (ps_lifecycle_write_lock() != 0)
@@ -32078,6 +32225,7 @@ ps_core_close_impl(void)
 		}
 		s->imm_memtable = NULL;
 		__atomic_store_n(&s->imm_active, 0, __ATOMIC_RELEASE);
+		s->imm_drain_waiters = 0;
 		__atomic_store_n(&s->memtable_pages_approx, 0, __ATOMIC_RELEASE);
 	}
 
@@ -33701,8 +33849,13 @@ ps_core_maintenance_impl(void)
 		 * poisoned.  Drop the request; nothing to retry until reopen. */
 		if (ps_manifest_poisoned())
 			continue;
-		ps_flusher_drain_shard(sh);
-		ps_lock_shard_wr(sh);
+		if (!ps_flusher_drain_and_lock_shard(sh))
+			continue;
+		if (ps_manifest_poisoned())
+		{
+			ps_unlock_shard(sh);
+			continue;
+		}
 		ps_lock_map_wr();
 		if (g_shards[sh].memtable != NULL &&
 			ps_memtable_count(g_shards[sh].memtable) > 0)
@@ -34422,6 +34575,7 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 		g_shards[i].imm_seg_off = 0;
 		g_shards[i].imm_coverage_ok = 0;
 		__atomic_store_n(&g_shards[i].imm_active, 0, __ATOMIC_RELEASE);
+		g_shards[i].imm_drain_waiters = 0;
 		__atomic_store_n(&g_shards[i].memtable_pages_approx, 0, __ATOMIC_RELEASE);
 		g_shards[i].gc_next_seg = 0;
 		g_shards[i].gc_debt_segments = 0;
@@ -34811,3 +34965,199 @@ ps_core_format_identities(const PsFormatIdentity **out)
 	*out = identities;
 	return sizeof(identities) / sizeof(identities[0]);
 }
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+void
+ps_test_flusher_set_hooks(PsAsyncFlusherHook before_phase_a,
+						  void *before_phase_a_arg,
+						  PsAsyncFlusherHook before_phase_b2,
+						  void *before_phase_b2_arg,
+						  PsAsyncFlusherHook drain_before_shard_lock,
+						  void *drain_before_shard_lock_arg)
+{
+	pthread_mutex_lock(&flusher_lock);
+	flusher_before_phase_a_hook = before_phase_a;
+	flusher_before_phase_a_arg = before_phase_a_arg;
+	flusher_before_phase_b2_hook = before_phase_b2;
+	flusher_before_phase_b2_arg = before_phase_b2_arg;
+	flusher_drain_before_shard_lock_hook = drain_before_shard_lock;
+	flusher_drain_before_shard_lock_arg = drain_before_shard_lock_arg;
+	pthread_mutex_unlock(&flusher_lock);
+}
+
+void
+ps_test_flusher_drain_shard(uint32_t shard)
+{
+	ps_flusher_drain_shard(shard);
+}
+
+void
+ps_test_flusher_drain_all(void)
+{
+	ps_flusher_drain_all();
+}
+
+int
+ps_test_flusher_drain_and_lock_shard(uint32_t shard)
+{
+	return ps_flusher_drain_and_lock_shard(shard);
+}
+
+void
+ps_test_request_page_flush(uint32_t shard)
+{
+	if (shard < PS_MAX_CHANNELS)
+		__atomic_store_n(&page_flush_requested[shard], 1, __ATOMIC_RELEASE);
+}
+
+int
+ps_test_shard_imm_active(uint32_t shard)
+{
+	if (shard >= core_shards())
+		return 0;
+	return __atomic_load_n(&g_shards[shard].imm_active, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+ps_test_shard_imm_drain_waiters(uint32_t shard)
+{
+	uint32_t	n = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	pthread_mutex_lock(&flusher_lock);
+	n = g_shards[shard].imm_drain_waiters;
+	pthread_mutex_unlock(&flusher_lock);
+	return n;
+}
+
+int
+ps_test_flusher_drain_waiters(void)
+{
+	int			n;
+
+	pthread_mutex_lock(&flusher_lock);
+	n = flusher_drain_waiters;
+	pthread_mutex_unlock(&flusher_lock);
+	return n;
+}
+
+uint32_t
+ps_test_shard_memtable_count(uint32_t shard)
+{
+	uint32_t	n = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_shard_rd(shard);
+	if (g_shards[shard].memtable != NULL)
+		n = ps_memtable_count(g_shards[shard].memtable);
+	ps_unlock_shard(shard);
+	return n;
+}
+
+uint32_t
+ps_test_shard_memtable_threshold(uint32_t shard)
+{
+	uint32_t	t = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_shard_rd(shard);
+	if (g_shards[shard].memtable != NULL)
+		t = ps_memtable_threshold(g_shards[shard].memtable);
+	ps_unlock_shard(shard);
+	return t;
+}
+
+int
+ps_test_shard_has_spare_memtable(uint32_t shard)
+{
+	int			has = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	pthread_mutex_lock(&flusher_lock);
+	has = g_shards[shard].spare_memtable != NULL;
+	pthread_mutex_unlock(&flusher_lock);
+	return has;
+}
+
+uint32_t
+ps_test_shard_spare_memtable_threshold(uint32_t shard)
+{
+	uint32_t	t = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	pthread_mutex_lock(&flusher_lock);
+	if (g_shards[shard].spare_memtable != NULL)
+		t = ps_memtable_threshold(g_shards[shard].spare_memtable);
+	pthread_mutex_unlock(&flusher_lock);
+	return t;
+}
+
+int
+ps_test_shard_flush_watermark(uint32_t shard, uint32_t *seg_id, uint64_t *seg_off)
+{
+	int			valid = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_shard_rd(shard);
+	ps_lock_map_rd();
+	valid = g_shards[shard].flush_watermark_valid;
+	if (valid)
+	{
+		if (seg_id)
+			*seg_id = g_shards[shard].flush_watermark.seg_id;
+		if (seg_off)
+			*seg_off = g_shards[shard].flush_watermark.seg_off;
+	}
+	ps_unlock_map();
+	ps_unlock_shard(shard);
+	return valid;
+}
+
+uint32_t
+ps_test_shard_layer_count(uint32_t shard)
+{
+	uint32_t	c = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_map_rd();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		const PsLayerDesc *d = &ps_layer_map.layers[i];
+
+		if (d->kind == PS_LAYER_IMAGE && !d->deleting &&
+			layer_shard_from_id(d->layer_id) == shard)
+			c++;
+	}
+	ps_unlock_map();
+	return c;
+}
+
+uint32_t
+ps_test_lifecycle_active_readers(void)
+{
+	uint32_t	n;
+
+	pthread_mutex_lock(&lifecycle_turnstile);
+	n = lifecycle_active_readers;
+	pthread_mutex_unlock(&lifecycle_turnstile);
+	return n;
+}
+
+uint32_t
+ps_test_lifecycle_waiting_writers(void)
+{
+	uint32_t	n;
+
+	pthread_mutex_lock(&lifecycle_turnstile);
+	n = lifecycle_waiting_writers;
+	pthread_mutex_unlock(&lifecycle_turnstile);
+	return n;
+}
+#endif

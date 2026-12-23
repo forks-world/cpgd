@@ -558,6 +558,33 @@ extern int ps_test_walidx_snapshot_horizon_header(uint32_t version, uint64_t seq
 
 extern uint64_t ps_test_gc_index_reads(void);
 extern uint64_t ps_test_gc_index_skips(void);
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+typedef void (*PsAsyncFlusherHook) (uint32_t shard, void *arg);
+
+extern void ps_test_flusher_set_hooks(PsAsyncFlusherHook before_phase_a,
+									  void *before_phase_a_arg,
+									  PsAsyncFlusherHook before_phase_b2,
+									  void *before_phase_b2_arg,
+									  PsAsyncFlusherHook drain_before_shard_lock,
+									  void *drain_before_shard_lock_arg);
+extern void ps_test_flusher_drain_shard(uint32_t shard);
+extern void ps_test_flusher_drain_all(void);
+extern int	ps_test_flusher_drain_and_lock_shard(uint32_t shard);
+extern void ps_test_request_page_flush(uint32_t shard);
+extern int	ps_test_shard_imm_active(uint32_t shard);
+extern uint32_t ps_test_shard_imm_drain_waiters(uint32_t shard);
+extern int	ps_test_flusher_drain_waiters(void);
+extern uint32_t ps_test_shard_memtable_count(uint32_t shard);
+extern uint32_t ps_test_shard_memtable_threshold(uint32_t shard);
+extern int	ps_test_shard_has_spare_memtable(uint32_t shard);
+extern uint32_t ps_test_shard_spare_memtable_threshold(uint32_t shard);
+extern int	ps_test_shard_flush_watermark(uint32_t shard, uint32_t *seg_id,
+										  uint64_t *seg_off);
+extern uint32_t ps_test_shard_layer_count(uint32_t shard);
+extern uint32_t ps_test_lifecycle_active_readers(void);
+extern uint32_t ps_test_lifecycle_waiting_writers(void);
+#endif
 extern int ps_test_gc_verified_local(uint32_t shard, uint32_t victim,
 									 void (*interpose)(void *), void *arg);
 extern void ps_test_set_gc_batch_hook(void (*hook)(void *), void *arg);
