@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "pagestore_core.h"
+#include "pagestore_memtable.h"
 #include "pagestore_storage.h"
 #include "pagestore_test_temp.h"
 
@@ -907,6 +908,190 @@ test_p2_multishard_chainswap_reservation_accounting(void)
 	alarm(0);
 }
 
+static uint64_t
+dummy_alloc_layer_id(void *ctx)
+{
+	uint64_t   *next = (uint64_t *) ctx;
+
+	return (*next)++;
+}
+
+static int
+fail_on_layer_cb(void *ctx, const PsLayerDesc *desc)
+{
+	(void) ctx;
+	(void) desc;
+	return -1;
+}
+
+/*
+ * Test 5 (P2 PRRT_kwDOWe6wTs7ISoWB): ps_memtable_discard_timeline() reclaims
+ * discarded slab slots in-place, frees excess trailing slabs, preserves data
+ * integrity even when mt->ents was reordered by qsort() (failed flush), and
+ * preserves append_seq lookup tie-breaking.
+ */
+static void
+test_memtable_discard_slab_reclamation(void)
+{
+	char		dir[PS_TEST_TEMP_PATH_MAX] = "pagestore-mt-discard-XXXXXX";
+	PsMemtable *mt;
+	PsKey		key = make_rel_key(505);
+	unsigned char pg[TEST_PAGE_SIZE];
+	unsigned char got[TEST_PAGE_SIZE];
+	unsigned char want[TEST_PAGE_SIZE];
+	uint64_t	out_lsn = 0;
+	uint64_t	next_lid = 1;
+	int			all_ok = 1;
+
+	/* 5a: Codex exact scenario: threshold 64, 1 live page on timeline 0,
+	 * 10,000 put/discard cycles on child timelines -> slab usage stays strictly
+	 * bounded at 1 slab (64 * page_size = 524,288 bytes), never ~82 MB. */
+	mt = ps_memtable_create(TEST_PAGE_SIZE, 64);
+	check(mt != NULL, "T5a ps_memtable_create(8192, 64)");
+	fill_page(pg, 100u, 0x5A, 0);
+	check(ps_memtable_put(mt, 0, &key, 0, 100u, pg, 1u, 100u, 0, 0, 0, 0) == 0,
+		  "T5a put surviving timeline-0 page");
+
+	for (uint32_t c = 0; c < 10000u; c++)
+	{
+		uint32_t	child_tl = 1u + (c % 4u);
+
+		fill_page(pg, 1000u + c, (unsigned char) (0x60 + (c & 0x0F)), c + 1u);
+		if (ps_memtable_put(mt, child_tl, &key, c + 1u, 1000u + c, pg,
+							2u + c, 1000u + c, 0, 0, 0, 0) != 0)
+		{
+			all_ok = 0;
+			break;
+		}
+		ps_memtable_discard_timeline(mt, child_tl);
+	}
+	check(all_ok, "T5a 10,000 put/discard cycles succeeded");
+	check(ps_memtable_count(mt) == 1,
+		  "T5a exactly 1 surviving entry after 10,000 cycles");
+	check(ps_memtable_slab_count(mt) == 1,
+		  "T5a slab count strictly bounded at 1 after 10,000 cycles");
+	check(ps_memtable_slab_bytes(mt) == (size_t) 64u * TEST_PAGE_SIZE,
+		  "T5a slab bytes strictly bounded at 64 * page_size (524,288 bytes)");
+	fill_page(want, 100u, 0x5A, 0);
+	check(ps_memtable_lookup(mt, 0, &key, 0, UINT64_MAX, 0, &out_lsn, NULL,
+							 got) == 1 &&
+		  out_lsn == 100u && memcmp(got, want, TEST_PAGE_SIZE) == 0,
+		  "T5a surviving timeline-0 page intact after 10,000 cycles");
+	ps_memtable_destroy(mt);
+
+	/* 5b: Multi-slab burst + post-qsort out-of-order entries + trailing slab
+	 * release + append_seq tie-breaking preservation. */
+	check(ps_test_mkdtemp(dir, sizeof(dir)) != NULL, "T5b mkdtemp");
+	open_async_store(dir, 1, 64);
+
+	mt = ps_memtable_create(TEST_PAGE_SIZE, 64);
+	check(mt != NULL, "T5b ps_memtable_create(8192, 64)");
+
+	/* Interleave TL1 (discarded) with surviving TL2 (early slabs) and TL0
+	 * (late slabs) across 220 pages (> 3 slabs of 64).  After qsort() by
+	 * (timeline, append_seq), TL0 entries from slab 3 precede TL2 entries from
+	 * slab 0 in mt->ents! */
+	all_ok = 1;
+	for (uint32_t i = 0; i < 220u; i++)
+	{
+		uint32_t	tl;
+		unsigned char tag;
+
+		if (i % 32u == 0u)
+		{
+			tl = 2u;			/* surviving pages scattered across slabs 0..3 */
+			tag = (unsigned char) (0x20u + (i / 32u));
+		}
+		else if (i >= 180u && (i % 10u == 0u))
+		{
+			tl = 0u;			/* surviving TL0 pages in slab 2..3 */
+			tag = (unsigned char) (0x80u + ((i - 180u) / 10u));
+		}
+		else
+		{
+			tl = 1u;			/* bulk child timeline to be discarded */
+			tag = 0x11u;
+		}
+		fill_page(pg, 2000u + i, tag, i);
+		if (ps_memtable_put(mt, tl, &key, i, 2000u + i, pg,
+							10u + i, 2000u + i, 0, 0, 0, 0) != 0)
+			all_ok = 0;
+	}
+	/* Also add two same-(lsn=500, admission_seq=0) entries on TL0 block 999 to
+	 * verify append_seq tie-breaking survives compaction. */
+	fill_page(pg, 500u, 0xE1, 999u);
+	if (ps_memtable_put(mt, 0, &key, 999u, 500u, pg, 0, 500u, 0, 0, 0, 0) != 0)
+		all_ok = 0;
+	fill_page(pg, 500u, 0xE2, 999u);
+	if (ps_memtable_put(mt, 0, &key, 999u, 500u, pg, 0, 500u, 0, 0, 0, 0) != 0)
+		all_ok = 0;
+
+	check(all_ok, "T5b staged 222 multi-slab interleaved pages");
+	check(ps_memtable_slab_count(mt) == 4,
+		  "T5b 222 pages allocated 4 slabs before discard");
+
+	/* Force a failed flush so ps_memtable_flush() runs qsort() by
+	 * (timeline, append_seq), putting slab-3 TL0 entries ahead of slab-0 TL2
+	 * entries in mt->ents. */
+	check(ps_memtable_flush(mt, dummy_alloc_layer_id, fail_on_layer_cb,
+							&next_lid) == -1,
+		  "T5b failed flush reordered mt->ents out of slab order");
+
+	/* Discard TL1: must compact all surviving TL0 + TL2 pages cleanly from
+	 * slabs 0..3 down into slab 0 without clobbering, and free slabs 1..3. */
+	ps_memtable_discard_timeline(mt, 1u);
+	check(ps_memtable_slab_count(mt) == 1,
+		  "T5b trailing slabs freed (nslabs == 1 after discarding TL1)");
+	check(ps_memtable_slab_bytes(mt) == (size_t) 64u * TEST_PAGE_SIZE,
+		  "T5b slab bytes compacted back to 1 slab");
+	check(!ps_memtable_has_timeline(mt, 1u), "T5b TL1 completely removed");
+
+	/* Verify every single surviving TL0 and TL2 page byte-for-byte. */
+	all_ok = 1;
+	for (uint32_t i = 0; i < 220u; i++)
+	{
+		uint32_t	tl;
+		unsigned char tag;
+
+		if (i % 32u == 0u)
+		{
+			tl = 2u;
+			tag = (unsigned char) (0x20u + (i / 32u));
+		}
+		else if (i >= 180u && (i % 10u == 0u))
+		{
+			tl = 0u;
+			tag = (unsigned char) (0x80u + ((i - 180u) / 10u));
+		}
+		else
+			continue;
+		fill_page(want, 2000u + i, tag, i);
+		if (ps_memtable_lookup(mt, tl, &key, i, UINT64_MAX, 0, &out_lsn, NULL,
+							   got) != 1 ||
+			out_lsn != 2000u + i || memcmp(got, want, TEST_PAGE_SIZE) != 0)
+			all_ok = 0;
+	}
+	check(all_ok,
+		  "T5b all surviving TL0 and TL2 pages intact after post-qsort compaction");
+
+	/* Verify same-LSN/zero-seq tie-breaking still returns the later append (0xE2). */
+	fill_page(want, 500u, 0xE2, 999u);
+	check(ps_memtable_lookup(mt, 0, &key, 999u, UINT64_MAX, 0, &out_lsn, NULL,
+							 got) == 1 &&
+		  out_lsn == 500u && memcmp(got, want, TEST_PAGE_SIZE) == 0,
+		  "T5b append_seq lookup tie-breaking preserved across compaction");
+
+	/* Discard remaining timelines -> count drops to 0, warm slab 0 retained. */
+	ps_memtable_discard_timeline(mt, 2u);
+	ps_memtable_discard_timeline(mt, 0u);
+	check(ps_memtable_count(mt) == 0 && ps_memtable_slab_count(mt) == 1,
+		  "T5b empty memtable retains single warm slab");
+
+	ps_memtable_destroy(mt);
+	ps_core_close();
+	ps_test_remove_tree(dir);
+}
+
 int
 main(void)
 {
@@ -914,6 +1099,7 @@ main(void)
 	test_p1_adjacent_guards();
 	test_p1_deadlock_avoidance();
 	test_p2_multishard_chainswap_reservation_accounting();
+	test_memtable_discard_slab_reclamation();
 
 	printf("pagestore_async_flusher_test: %d checks, %d failures\n",
 		   checks, failures);

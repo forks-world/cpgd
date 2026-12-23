@@ -19,6 +19,8 @@ typedef struct MemEnt
 	uint64_t	lsn;
 	uint64_t	admission_seq;
 	unsigned char *page;		/* owned copy, page_size bytes */
+	uint32_t	slab_idx;		/* slab index owning page */
+	uint32_t	slab_slot;		/* page slot within slabs[slab_idx] */
 	uint64_t	growth_lsn;
 	uint64_t	order_id;
 	uint64_t	seg_off;
@@ -62,15 +64,23 @@ ps_memtable_create(uint32_t page_size, uint32_t threshold)
 }
 
 static unsigned char *
-alloc_slab_page(PsMemtable *mt)
+alloc_slab_page(PsMemtable *mt, uint32_t *out_slab, uint32_t *out_slot)
 {
 	MemSlab    *sl;
+	uint32_t	sidx;
+	uint32_t	slot;
 
 	if (mt->nslabs > 0)
 	{
-		sl = &mt->slabs[mt->nslabs - 1];
+		sidx = mt->nslabs - 1;
+		sl = &mt->slabs[sidx];
 		if (sl->used < sl->cap)
-			return sl->buf + (size_t) (sl->used++) * mt->page_size;
+		{
+			slot = sl->used++;
+			*out_slab = sidx;
+			*out_slot = slot;
+			return sl->buf + (size_t) slot * mt->page_size;
+		}
 	}
 	if (mt->nslabs == mt->slabs_cap)
 	{
@@ -82,13 +92,16 @@ alloc_slab_page(PsMemtable *mt)
 		mt->slabs = ns;
 		mt->slabs_cap = newcap;
 	}
-	sl = &mt->slabs[mt->nslabs];
+	sidx = mt->nslabs;
+	sl = &mt->slabs[sidx];
 	sl->buf = malloc((size_t) mt->slab_pages * mt->page_size);
 	if (!sl->buf)
 		return NULL;
 	sl->cap = mt->slab_pages;
 	sl->used = 1;
 	mt->nslabs++;
+	*out_slab = sidx;
+	*out_slot = 0;
 	return sl->buf;
 }
 
@@ -135,6 +148,8 @@ ps_memtable_put(PsMemtable *mt, uint32_t timeline, const PsKey *key,
 {
 	MemEnt	   *e;
 	unsigned char *copy;
+	uint32_t	slab_idx = 0;
+	uint32_t	slab_slot = 0;
 
 	if (mt->n == mt->cap)
 	{
@@ -146,7 +161,7 @@ ps_memtable_put(PsMemtable *mt, uint32_t timeline, const PsKey *key,
 		mt->ents = ne;
 		mt->cap = newcap;
 	}
-	copy = alloc_slab_page(mt);
+	copy = alloc_slab_page(mt, &slab_idx, &slab_slot);
 	if (!copy)
 		return -1;
 	memcpy(copy, page, mt->page_size);
@@ -158,6 +173,8 @@ ps_memtable_put(PsMemtable *mt, uint32_t timeline, const PsKey *key,
 	e->lsn = lsn;
 	e->admission_seq = admission_seq;
 	e->page = copy;
+	e->slab_idx = slab_idx;
+	e->slab_slot = slab_slot;
 	e->growth_lsn = growth_lsn;
 	e->order_id = order_id;
 	e->seg_off = seg_off;
@@ -187,6 +204,24 @@ ps_memtable_room(const PsMemtable *mt)
 	return mt->threshold - mt->n;
 }
 
+uint32_t
+ps_memtable_slab_count(const PsMemtable *mt)
+{
+	return mt ? mt->nslabs : 0;
+}
+
+size_t
+ps_memtable_slab_bytes(const PsMemtable *mt)
+{
+	size_t		total = 0;
+
+	if (!mt)
+		return 0;
+	for (uint32_t i = 0; i < mt->nslabs; i++)
+		total += (size_t) mt->slabs[i].cap * mt->page_size;
+	return total;
+}
+
 int
 ps_memtable_full(const PsMemtable *mt)
 {
@@ -204,10 +239,34 @@ ps_memtable_has_timeline(const PsMemtable *mt, uint32_t timeline)
 	return 0;
 }
 
+static int
+ent_slab_pos_cmp(const void *pa, const void *pb)
+{
+	const MemEnt *a = (const MemEnt *) pa;
+	const MemEnt *b = (const MemEnt *) pb;
+
+	if (a->slab_idx != b->slab_idx)
+		return a->slab_idx < b->slab_idx ? -1 : 1;
+	if (a->slab_slot != b->slab_slot)
+		return a->slab_slot < b->slab_slot ? -1 : 1;
+	return 0;
+}
+
+static int
+ent_append_seq_cmp(const void *pa, const void *pb)
+{
+	uint64_t	a = ((const MemEnt *) pa)->append_seq;
+	uint64_t	b = ((const MemEnt *) pb)->append_seq;
+
+	return a < b ? -1 : (a > b ? 1 : 0);
+}
+
 void
 ps_memtable_discard_timeline(PsMemtable *mt, uint32_t timeline)
 {
-	uint32_t out = 0;
+	uint32_t	out = 0;
+	uint32_t	dst_slab = 0;
+	uint32_t	dst_slot = 0;
 
 	if (mt == NULL)
 		return;
@@ -219,9 +278,51 @@ ps_memtable_discard_timeline(PsMemtable *mt, uint32_t timeline)
 			mt->ents[out] = mt->ents[i];
 		out++;
 	}
+	if (out == mt->n)
+		return;
 	mt->n = out;
 	if (mt->n == 0)
+	{
 		free_pages(mt);
+		return;
+	}
+
+	/*
+	 * Compact surviving pages downward into slabs[0..] in-place (zero heap
+	 * allocations) and free excess trailing slabs.  Sorting surviving entries
+	 * by (slab_idx, slab_slot) ascending guarantees that every destination
+	 * slot is at or strictly before its source slot and strictly before all
+	 * uncopied surviving entries, even if an earlier failed flush qsort()'d
+	 * mt->ents out of allocation order.
+	 */
+	qsort(mt->ents, mt->n, sizeof(MemEnt), ent_slab_pos_cmp);
+	for (uint32_t k = 0; k < mt->n; k++)
+	{
+		unsigned char *dst_ptr;
+
+		while (dst_slot == mt->slabs[dst_slab].cap)
+		{
+			mt->slabs[dst_slab].used = mt->slabs[dst_slab].cap;
+			dst_slab++;
+			dst_slot = 0;
+		}
+		dst_ptr = mt->slabs[dst_slab].buf + (size_t) dst_slot * mt->page_size;
+		if (mt->ents[k].slab_idx != dst_slab || mt->ents[k].slab_slot != dst_slot)
+		{
+			memmove(dst_ptr, mt->ents[k].page, mt->page_size);
+			mt->ents[k].page = dst_ptr;
+			mt->ents[k].slab_idx = dst_slab;
+			mt->ents[k].slab_slot = dst_slot;
+		}
+		dst_slot++;
+	}
+	mt->slabs[dst_slab].used = dst_slot;
+	for (uint32_t s = dst_slab + 1; s < mt->nslabs; s++)
+		free(mt->slabs[s].buf);
+	mt->nslabs = dst_slab + 1;
+
+	/* Restore append_seq order so ps_memtable_lookup() tie-breaking stays exact. */
+	qsort(mt->ents, mt->n, sizeof(MemEnt), ent_append_seq_cmp);
 }
 
 int

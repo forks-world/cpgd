@@ -41,6 +41,8 @@ extern int	ps_memtable_put(PsMemtable *mt, uint32_t timeline, const PsKey *key,
 extern uint32_t ps_memtable_count(const PsMemtable *mt);
 extern uint32_t ps_memtable_threshold(const PsMemtable *mt);
 extern uint32_t ps_memtable_room(const PsMemtable *mt);	/* slots until full */
+extern uint32_t ps_memtable_slab_count(const PsMemtable *mt);
+extern size_t ps_memtable_slab_bytes(const PsMemtable *mt);
 extern int	ps_memtable_full(const PsMemtable *mt);	/* count >= threshold */
 extern void ps_memtable_clear(PsMemtable *mt);
 extern int	ps_memtable_has_timeline(const PsMemtable *mt, uint32_t timeline);
