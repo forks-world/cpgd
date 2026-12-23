@@ -27,13 +27,24 @@ typedef struct MemEnt
 	uint32_t	flags;
 } MemEnt;
 
+typedef struct MemSlab
+{
+	unsigned char *buf;
+	uint32_t	cap;			/* capacity in pages */
+	uint32_t	used;			/* pages allocated from this slab */
+} MemSlab;
+
 struct PsMemtable
 {
 	uint32_t	page_size;
 	uint32_t	threshold;
+	uint32_t	slab_pages;		/* pages per slab chunk */
 	MemEnt	   *ents;
 	uint32_t	n;
 	uint32_t	cap;
+	MemSlab    *slabs;
+	uint32_t	nslabs;
+	uint32_t	slabs_cap;
 	uint64_t	next_append_seq;
 };
 
@@ -46,15 +57,61 @@ ps_memtable_create(uint32_t page_size, uint32_t threshold)
 		return NULL;
 	mt->page_size = page_size;
 	mt->threshold = threshold ? threshold : 1;
+	mt->slab_pages = mt->threshold > 512 ? 512 : mt->threshold;
 	return mt;
+}
+
+static unsigned char *
+alloc_slab_page(PsMemtable *mt)
+{
+	MemSlab    *sl;
+
+	if (mt->nslabs > 0)
+	{
+		sl = &mt->slabs[mt->nslabs - 1];
+		if (sl->used < sl->cap)
+			return sl->buf + (size_t) (sl->used++) * mt->page_size;
+	}
+	if (mt->nslabs == mt->slabs_cap)
+	{
+		uint32_t	newcap = mt->slabs_cap ? mt->slabs_cap * 2 : 4;
+		MemSlab    *ns = realloc(mt->slabs, (size_t) newcap * sizeof(MemSlab));
+
+		if (!ns)
+			return NULL;
+		mt->slabs = ns;
+		mt->slabs_cap = newcap;
+	}
+	sl = &mt->slabs[mt->nslabs];
+	sl->buf = malloc((size_t) mt->slab_pages * mt->page_size);
+	if (!sl->buf)
+		return NULL;
+	sl->cap = mt->slab_pages;
+	sl->used = 1;
+	mt->nslabs++;
+	return sl->buf;
 }
 
 static void
 free_pages(PsMemtable *mt)
 {
-	for (uint32_t i = 0; i < mt->n; i++)
-		free(mt->ents[i].page);
+	/* Retain the first slab warm for zero-alloc reuse across flushes. */
+	for (uint32_t i = 1; i < mt->nslabs; i++)
+		free(mt->slabs[i].buf);
+	if (mt->nslabs > 0)
+	{
+		mt->slabs[0].used = 0;
+		mt->nslabs = 1;
+	}
 	mt->n = 0;
+}
+
+void
+ps_memtable_clear(PsMemtable *mt)
+{
+	if (!mt)
+		return;
+	free_pages(mt);
 }
 
 void
@@ -62,7 +119,9 @@ ps_memtable_destroy(PsMemtable *mt)
 {
 	if (!mt)
 		return;
-	free_pages(mt);
+	for (uint32_t i = 0; i < mt->nslabs; i++)
+		free(mt->slabs[i].buf);
+	free(mt->slabs);
 	free(mt->ents);
 	free(mt);
 }
@@ -87,7 +146,7 @@ ps_memtable_put(PsMemtable *mt, uint32_t timeline, const PsKey *key,
 		mt->ents = ne;
 		mt->cap = newcap;
 	}
-	copy = malloc(mt->page_size);
+	copy = alloc_slab_page(mt);
 	if (!copy)
 		return -1;
 	memcpy(copy, page, mt->page_size);
@@ -149,15 +208,14 @@ ps_memtable_discard_timeline(PsMemtable *mt, uint32_t timeline)
 	for (uint32_t i = 0; i < mt->n; i++)
 	{
 		if (mt->ents[i].timeline == timeline)
-		{
-			free(mt->ents[i].page);
 			continue;
-		}
 		if (out != i)
 			mt->ents[out] = mt->ents[i];
 		out++;
 	}
 	mt->n = out;
+	if (mt->n == 0)
+		free_pages(mt);
 }
 
 int
@@ -204,6 +262,90 @@ ent_timeline_cmp(const void *pa, const void *pb)
 		return a < b ? -1 : 1;
 	return ((const MemEnt *) pa)->append_seq < ((const MemEnt *) pb)->append_seq ? -1 :
 		(((const MemEnt *) pa)->append_seq > ((const MemEnt *) pb)->append_seq ? 1 : 0);
+}
+
+int
+ps_memtable_build_layers(PsMemtable *mt, PsAllocLayerId alloc, void *ctx,
+						 PsLayerDesc **out_descs, uint32_t *out_count)
+{
+	uint32_t	i = 0;
+	PsLayerDesc *descs = NULL;
+	uint32_t	ndescs = 0;
+	uint32_t	cap = 0;
+
+	*out_descs = NULL;
+	*out_count = 0;
+	if (!mt || mt->n == 0)
+		return 0;
+
+	qsort(mt->ents, mt->n, sizeof(MemEnt), ent_timeline_cmp);
+
+	while (i < mt->n)
+	{
+		uint32_t	tl = mt->ents[i].timeline;
+		uint32_t	j = i;
+		uint32_t	m;
+		PsImgRec   *recs;
+		PsLayerDesc desc;
+		uint64_t	layer_id;
+
+		while (j < mt->n && mt->ents[j].timeline == tl)
+			j++;
+		m = j - i;
+
+		if (ndescs == cap)
+		{
+			uint32_t	newcap = cap ? cap * 2 : 4;
+			PsLayerDesc *nd = realloc(descs, (size_t) newcap * sizeof(PsLayerDesc));
+
+			if (!nd)
+			{
+				*out_descs = descs;
+				*out_count = ndescs;
+				return -1;
+			}
+			descs = nd;
+			cap = newcap;
+		}
+
+		recs = malloc((size_t) m * sizeof(PsImgRec));
+		if (!recs)
+		{
+			*out_descs = descs;
+			*out_count = ndescs;
+			return -1;
+		}
+		for (uint32_t r = 0; r < m; r++)
+		{
+			recs[r].key = mt->ents[i + r].key;
+			recs[r].block = mt->ents[i + r].block;
+			recs[r].lsn = mt->ents[i + r].lsn;
+			recs[r].admission_seq = mt->ents[i + r].admission_seq;
+			recs[r].page = mt->ents[i + r].page;
+			recs[r].growth_lsn = mt->ents[i + r].growth_lsn;
+			recs[r].order_id = mt->ents[i + r].order_id;
+			recs[r].seg_off = mt->ents[i + r].seg_off;
+			recs[r].seg_id = mt->ents[i + r].seg_id;
+			recs[r].flags = mt->ents[i + r].flags;
+		}
+
+		layer_id = alloc(ctx);
+		if (ps_image_layer_write(layer_id, tl, recs, m, mt->page_size,
+								 &desc) != 0)
+		{
+			free(recs);
+			*out_descs = descs;
+			*out_count = ndescs;
+			return -1;
+		}
+		free(recs);
+		descs[ndescs++] = desc;
+		i = j;
+	}
+
+	*out_descs = descs;
+	*out_count = ndescs;
+	return 0;
 }
 
 int

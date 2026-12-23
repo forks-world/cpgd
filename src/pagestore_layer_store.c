@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,97 @@ ps_layer_store_set_page_size(uint32_t value)
 static char layer_dir[4096];
 static char object_dir[4096];
 static PsStoreOwner *layer_owner;
+
+/* Cache the open fd of in-progress local layer writes across create -> write_at
+ * -> seal so writing a multi-chunk layer avoids repeated open()/close() calls. */
+#define LOCAL_WRITE_FD_SLOTS 8
+
+typedef struct LocalWriteFdSlot
+{
+	int			in_use;
+	uint64_t	layer_id;
+	int			fd;
+} LocalWriteFdSlot;
+
+static pthread_mutex_t local_write_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static LocalWriteFdSlot local_write_fds[LOCAL_WRITE_FD_SLOTS];
+
+static void
+local_write_fd_put(uint64_t layer_id, int fd)
+{
+	int			free_slot = -1;
+
+	pthread_mutex_lock(&local_write_fd_lock);
+	for (int i = 0; i < LOCAL_WRITE_FD_SLOTS; i++)
+	{
+		if (local_write_fds[i].in_use && local_write_fds[i].layer_id == layer_id)
+		{
+			int old_fd = local_write_fds[i].fd;
+
+			local_write_fds[i].fd = fd;
+			pthread_mutex_unlock(&local_write_fd_lock);
+			if (old_fd >= 0 && old_fd != fd)
+				close(old_fd);
+			return;
+		}
+		if (!local_write_fds[i].in_use && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot >= 0)
+	{
+		local_write_fds[free_slot].in_use = 1;
+		local_write_fds[free_slot].layer_id = layer_id;
+		local_write_fds[free_slot].fd = fd;
+		pthread_mutex_unlock(&local_write_fd_lock);
+		return;
+	}
+	pthread_mutex_unlock(&local_write_fd_lock);
+	close(fd);
+}
+
+static int
+local_write_fd_take(uint64_t layer_id)
+{
+	int			fd = -1;
+
+	pthread_mutex_lock(&local_write_fd_lock);
+	for (int i = 0; i < LOCAL_WRITE_FD_SLOTS; i++)
+	{
+		if (local_write_fds[i].in_use && local_write_fds[i].layer_id == layer_id)
+		{
+			fd = local_write_fds[i].fd;
+			local_write_fds[i].in_use = 0;
+			local_write_fds[i].layer_id = 0;
+			local_write_fds[i].fd = -1;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&local_write_fd_lock);
+	return fd;
+}
+
+static void
+local_write_fd_close_all(void)
+{
+	int			fds[LOCAL_WRITE_FD_SLOTS];
+	int			n = 0;
+
+	pthread_mutex_lock(&local_write_fd_lock);
+	for (int i = 0; i < LOCAL_WRITE_FD_SLOTS; i++)
+	{
+		if (local_write_fds[i].in_use)
+		{
+			fds[n++] = local_write_fds[i].fd;
+			local_write_fds[i].in_use = 0;
+			local_write_fds[i].layer_id = 0;
+			local_write_fds[i].fd = -1;
+		}
+	}
+	pthread_mutex_unlock(&local_write_fd_lock);
+	for (int i = 0; i < n; i++)
+		if (fds[i] >= 0)
+			close(fds[i]);
+}
 
 static int layer_id_shard(uint64_t layer_id);
 static int fsync_dir(const char *dir);
@@ -259,6 +351,7 @@ fail:
 static void
 local_close(void)
 {
+	local_write_fd_close_all();
 	/* a reopened store must verify what it reads again */
 	ps_image_layer_cache_reset();
 	layer_dir[0] = '\0';
@@ -1125,20 +1218,25 @@ local_create_local_layer(uint64_t layer_id, char *uri, uint32_t uri_len)
 	fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
 	if (fd < 0)
 		return -1;
-	close(fd);
 	if (local_fsync_dir() != 0)
 	{
+		close(fd);
 		unlink(path);
 		return -1;
 	}
 	if (ps_fault_probe(PS_FAULT_POINT_IMAGE_LAYER_AFTER_CREATE) != 0)
+	{
+		close(fd);
 		return -1;
+	}
 	n = snprintf(uri, uri_len, "%s", path);
 	if (n < 0 || (uint32_t) n >= uri_len)
 	{
+		close(fd);
 		unlink(path);
 		return -1;
 	}
+	local_write_fd_put(layer_id, fd);
 	return 0;
 }
 
@@ -1196,12 +1294,20 @@ local_write_local_layer_at(uint64_t layer_id, uint64_t off,
 	uint32_t	done = 0;
 	const char *bytes = buf;
 
+	int			cached = 0;
+
 	if (!local_owner_current() || off > INT64_MAX || len > INT64_MAX - off ||
 		local_layer_path(layer_id, path, sizeof(path)) != 0)
 		return -1;
-	fd = open(path, O_WRONLY);
-	if (fd < 0)
-		return -1;
+	fd = local_write_fd_take(layer_id);
+	if (fd >= 0)
+		cached = 1;
+	else
+	{
+		fd = open(path, O_WRONLY);
+		if (fd < 0)
+			return -1;
+	}
 	while (done < len)
 	{
 		ssize_t		written = pwrite(fd, bytes + done, len - done, (off_t) (off + done));
@@ -1215,9 +1321,16 @@ local_write_local_layer_at(uint64_t layer_id, uint64_t off,
 		}
 		done += (uint32_t) written;
 	}
-	if (close(fd) != 0)
+	if (ps_fault_probe(PS_FAULT_POINT_IMAGE_LAYER_AFTER_WRITE) != 0)
+	{
+		close(fd);
 		return -1;
-	return ps_fault_probe(PS_FAULT_POINT_IMAGE_LAYER_AFTER_WRITE) == 0 ? 0 : -1;
+	}
+	if (cached)
+		local_write_fd_put(layer_id, fd);
+	else if (close(fd) != 0)
+		return -1;
+	return 0;
 }
 
 static int
@@ -1231,9 +1344,13 @@ local_seal_local_layer(uint64_t layer_id)
 		return -1;
 	if (local_layer_path(layer_id, path, sizeof(path)) != 0)
 		return -1;
-	fd = open(path, O_RDONLY);
+	fd = local_write_fd_take(layer_id);
 	if (fd < 0)
-		return -1;
+	{
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			return -1;
+	}
 	rc = fsync(fd);
 	close(fd);
 	if (rc != 0)
@@ -1498,6 +1615,13 @@ local_delete_local_layer(const PsLayerDesc *layer)
 
 	if (!local_owner_current())
 		return -1;
+
+	{
+		int			wfd = local_write_fd_take(layer->layer_id);
+
+		if (wfd >= 0)
+			close(wfd);
+	}
 
 	nlocs = layer->location_count;
 	if (nlocs > PS_LAYER_MAX_LOCATIONS)

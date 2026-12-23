@@ -917,6 +917,7 @@ run_request_admitted(PsChannel *ch)
 
 		if (request_is_write(op))
 		{
+			ps_shard_wait_memtable_budget(shard);
 			ps_lock_shard_wr(shard);
 			handle_request(ch);
 			ps_unlock_shard(shard);
@@ -2090,6 +2091,10 @@ main(int argc, char **argv)
 	}
 
 	ps_nshards = nshards;
+	async_memtable_flush = (flush_pages >= 64 &&
+							maintenance_pause_file == NULL &&
+							test_admission_pause_file == NULL &&
+							shutdown_cancel_pause_file == NULL);
 	if (ps_fault_init(store_dir) != 0)
 	{
 		fprintf(stderr, "cpgd: invalid fault configuration\n");

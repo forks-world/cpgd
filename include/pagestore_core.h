@@ -45,6 +45,7 @@ extern int	compact_layers;		/* compact a timeline past this many image layers */
 extern int	segment_gc_enabled;	/* reclaim layer-covered POSIX segments */
 extern int	cache_pages;		/* materialized-page cache size (pages; 0=off) */
 extern int	use_layers;			/* rebuild read state from layers (vs segments) */
+extern int	async_memtable_flush; /* flush full memtables on a background thread */
 extern uint64_t page_reclaim_high_water_bytes;
 extern uint64_t page_reclaim_catchup_bytes;
 extern uint64_t wal_reclaim_high_water_bytes;
@@ -530,6 +531,9 @@ extern int	fork_grow(uint32_t timeline, const PsKey *key, uint32_t to_nblocks,
 extern void ps_lock_shard_rd(uint32_t shard);
 extern void ps_lock_shard_wr(uint32_t shard);
 extern void ps_unlock_shard(uint32_t shard);
+/* Called outside shard locks before writes when async_memtable_flush is on:
+ * bounds per-shard active memtable memory if background flushing falls behind. */
+extern void ps_shard_wait_memtable_budget(uint32_t shard);
 extern void ps_lock_map_rd(void);
 extern void ps_lock_map_wr(void);
 extern void ps_unlock_map(void);
