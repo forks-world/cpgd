@@ -756,6 +756,14 @@ cpgd_rxbuf_recv_exact(int fd, CpgdRxBuf *rb, void *dst, size_t len,
 		}
 
 		rb->off = rb->len = 0;
+		if (len - copied >= 8192)
+		{
+			if (recv_exact_deadline(fd, out + copied, len - copied,
+									timeout_ms, &deadline_ms,
+									intr_fn, intr_arg) != 0)
+				return -1;
+			return 0;
+		}
 		for (;;)
 		{
 			ssize_t		n;

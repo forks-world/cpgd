@@ -73,6 +73,13 @@ extern int ps_artifact_begin(uint32_t tl, const PsKey *key, uint64_t lsn,
 extern int ps_artifact_write(uint32_t tl, const PsKey *key, uint32_t block,
 	const unsigned char *page, uint64_t lsn, uint64_t token, uint64_t *seq,
 	PsArtifactRefuseReason *reason);
+/* Coalesced batch write for ordinary relation WRITEV: packs eligible WAL-versioned
+ * pages into a single contiguous seg_write() per chunk (no in-memory mutations if
+ * seg_write fails) and falls back to ps_artifact_write() for non-batchable pages. */
+extern int ps_writev_batch(uint32_t timeline, const PsKey *key,
+	uint32_t start_block, const unsigned char *pages, uint32_t nblocks,
+	uint64_t *out_last_admission_seq, uint32_t *out_failed_idx,
+	PsArtifactRefuseReason *reason_out);
 /* Variant for a write that is a real-time local operation even though the page
  * it carries has an older pd_lsn (a materializer flushing replayed pages):
  * growth is ordered at floor_lsn instead of being refused by the forkmeta
@@ -482,6 +489,15 @@ extern int	read_resolve_version(uint32_t timeline, const PsKey *key,
 extern int	read_resolve(uint32_t timeline, const PsKey *key, uint32_t block,
 						 uint64_t read_lsn, uint64_t read_seq,
 						 unsigned char *out, uint64_t *out_ver);
+/* Coalesced batch read for ordinary relation READV: resolves ancestry/fork
+ * metadata once per batch, coalesces contiguous same-(shard, seg) segment reads
+ * into single seg_read() calls, and skips pgcache insertion on bulk scans
+ * (nblocks >= 8).  Returns 0 on success (unwritten pages zero-filled) or < 0 on
+ * error (-1 / -2). */
+extern int	read_resolve_batch(uint32_t timeline, const PsKey *key,
+							   uint32_t start_block, uint32_t nblocks,
+							   uint64_t read_lsn, uint64_t read_seq,
+							   unsigned char *out);
 /* Startup redo reads a finite branch's inherited base at its fork snapshot. */
 extern int read_resolve_branch_redo(uint32_t timeline, const PsKey *key,
 								   uint32_t block, uint64_t read_lsn,

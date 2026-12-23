@@ -39,6 +39,7 @@ extern int	ps_memtable_put(PsMemtable *mt, uint32_t timeline, const PsKey *key,
 							uint32_t seg_id, uint64_t seg_off, uint32_t flags);
 
 extern uint32_t ps_memtable_count(const PsMemtable *mt);
+extern uint32_t ps_memtable_room(const PsMemtable *mt);	/* slots until full */
 extern int	ps_memtable_full(const PsMemtable *mt);	/* count >= threshold */
 extern int	ps_memtable_has_timeline(const PsMemtable *mt, uint32_t timeline);
 /* Discard staged versions owned by a timeline after BEGIN_DELETE drains writers. */
