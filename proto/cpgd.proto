@@ -1,0 +1,124 @@
+syntax = "proto3";
+
+package forks.cpgd.v1;
+
+// Public wire contract for cpgd (open-source C page-store daemon).
+//
+// Transport: Unix Domain Socket (unix:///path/to/cpgd.sock) or TCP
+// (tcp://host:port) using the 32-byte little-endian framed envelope with
+// CRC32C integrity specified in WIRE_PROTOCOL.md.
+//
+// This contract removes the legacy 128-channel POSIX shared-memory ceiling and
+// establishes a clean process/network boundary between compute engines (e.g.
+// forkpg) and the page-store daemon.
+
+enum FrameMessageType {
+  FRAME_MSG_UNSPECIFIED      = 0;
+  FRAME_MSG_HELLO            = 1;  // Capability & page-size handshake
+  FRAME_MSG_RPC              = 2;  // Data/metadata/WAL/branch/retention/artifact RPC
+  FRAME_MSG_FENCE_BEGIN      = 3;  // Acquire connection-scoped admission fence
+  FRAME_MSG_FENCE_ACTIVE     = 4;  // Check active admission fence token
+  FRAME_MSG_FENCE_END        = 5;  // Release admission fence token
+  FRAME_MSG_INSPECT_SNAPSHOT = 6;  // Read-only consistent daemon telemetry snapshot
+  FRAME_MSG_INSPECT_RELATION = 7;  // Read-only relation fork/existence probe
+  FRAME_MSG_WAL_VACUUM       = 8;  // Trigger or inspect WAL vacuum pass
+  FRAME_MSG_PING             = 9;  // Lightweight liveness probe
+}
+
+message HelloRequest {
+  uint32 wire_version       = 1;
+  uint32 expected_page_size = 2;  // 0 = accept daemon's configured page_size
+  uint32 required_caps      = 3;  // PS_FRONTEND_CAP_* bitmask
+  uint32 client_pid         = 4;  // Diagnostic only; never used for fencing
+}
+
+message HelloResponse {
+  uint32 status                = 1;  // 0 = OK, non-zero = rejected
+  uint32 wire_version          = 2;
+  uint32 protocol_version      = 3;  // Storage IPC protocol version
+  uint32 page_size             = 4;
+  uint32 io_unit               = 5;
+  uint32 nshards               = 6;
+  uint32 frontend_capabilities = 7;  // PS_FRONTEND_CAP_* bitmask
+  uint64 daemon_instance       = 8;  // Non-zero monotonic boot identity
+}
+
+message ObjectKey {
+  uint32 spc_oid    = 1;
+  uint32 db_oid     = 2;
+  uint32 rel_number = 3;
+  int32  fork_num   = 4;
+  uint32 klass      = 5;  // PsObjClass (relation, SLRU, control, artifact, ...)
+}
+
+message RpcRequest {
+  uint32    opcode          = 1;  // PsOpcode
+  uint32    is_redo         = 2;
+  uint32    skip_fsync      = 3;
+  uint32    blocknum        = 4;
+  uint32    nblocks         = 5;
+  uint32    old_nblocks     = 6;
+  uint32    timeline        = 7;
+  uint32    parent_timeline = 8;
+  uint32    datalen         = 9;
+  uint32    pad1            = 10;
+  uint64    req_lsn         = 11;
+  uint64    req_floor_lsn   = 12;
+  uint64    req_seq         = 13;
+  uint64    incarnation     = 14;
+  ObjectKey key             = 15;
+  bytes     payload         = 16; // Exact payload bytes (0..io_unit)
+}
+
+message RpcResponse {
+  uint32 status          = 1;  // PS_STATUS_OK / ERROR / STALE
+  uint32 result          = 2;
+  uint32 nblocks         = 3;
+  uint32 old_nblocks     = 4;
+  uint32 timeline        = 5;
+  uint32 parent_timeline = 6;
+  uint32 blocknum        = 7;
+  uint32 datalen         = 8;
+  uint64 req_lsn         = 9;
+  uint64 req_floor_lsn   = 10;
+  uint64 req_seq         = 11;
+  uint64 incarnation     = 12;
+  bytes  payload         = 13; // Exact response payload bytes (0..io_unit)
+}
+
+message FenceBeginRequest {
+  uint64 redo_lsn = 1;
+}
+
+message FenceBeginResponse {
+  uint32 acquired = 1;  // 1 if acquired, 0 if busy
+  uint64 token    = 2;  // Fence epoch bound to this connection
+}
+
+message FenceActiveRequest {
+  uint64 token = 1;
+}
+
+message FenceActiveResponse {
+  uint32 active = 1;
+}
+
+message FenceEndRequest {
+  uint64 token = 1;
+}
+
+message FenceEndResponse {
+  uint32 released = 1;
+}
+
+message InspectRelationRequest {
+  uint32    timeline             = 1;
+  uint64    expected_incarnation = 2;
+  uint64    lsn                  = 3;
+  ObjectKey key                  = 4;
+}
+
+message WalVacuumRequest {
+  uint32 status_only  = 1;  // 1 = inspect only, 0 = trigger + wait
+  uint32 wait_seconds = 2;  // 1..3600 when status_only == 0
+}
