@@ -108,6 +108,14 @@ cpgd_gc_crash_client = executable('cpgd_gc_crash_client',
 
 # --- New protocol & concurrency suite --------------------------------------
 
+cpgd_wire_test = executable('cpgd_wire_test',
+  files('tests/cpgd_wire_test.c') + cpgd_proto_sources,
+  include_directories: inc,
+  dependencies: [threads_dep],
+  install: false,
+)
+test('cpgd_wire', cpgd_wire_test, timeout: 30)
+
 cpgd_protocol_test = executable('cpgd_protocol_test',
   files('tests/cpgd_protocol_test.c') + cpgd_proto_sources,
   include_directories: inc,

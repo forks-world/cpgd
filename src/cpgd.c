@@ -2156,12 +2156,17 @@ main(int argc, char **argv)
 		if (rc <= 0)
 			continue;
 
-#ifdef SOCK_CLOEXEC
-		cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+		cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 #else
 		cfd = accept(listen_fd, NULL, NULL);
 		if (cfd >= 0)
+		{
+			int cfl = fcntl(cfd, F_GETFL, 0);
 			(void) fcntl(cfd, F_SETFD, FD_CLOEXEC);
+			if (cfl >= 0)
+				(void) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
+		}
 #endif
 		if (cfd < 0)
 		{
