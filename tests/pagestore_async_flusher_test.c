@@ -1178,8 +1178,17 @@ test_flusher_round_robin_fairness(void)
 	pthread_mutex_unlock(&rec.gate.mu);
 	check(ps_test_shard_layer_count(0) == 2 && ps_test_shard_layer_count(1) == 1,
 		  "T6 final layer counts shard 0 = 2, shard 1 = 1");
-	check(ps_test_lifecycle_active_readers() == 0,
-		  "T6 lifecycle_active_readers == 0 after drain");
+	/* Synchronize through lifecycle write lock: memtable_flusher_worker()
+	 * broadcasts flusher_done_cond before ps_unlock_shard() and
+	 * ps_lifecycle_read_release_reserved(), so ps_lifecycle_write_lock()
+	 * deterministically waits for the final reservation release (and proves
+	 * no reservation leaked under the active alarm). */
+	check(ps_lifecycle_write_lock() == 0,
+		  "T6 lifecycle write lock acquires after flusher releases reservation");
+	ps_lifecycle_write_unlock();
+	check(ps_test_lifecycle_active_readers() == 0 &&
+		  ps_test_lifecycle_waiting_writers() == 0,
+		  "T6 lifecycle_active_readers == 0 after lifecycle fence");
 
 	ps_test_flusher_set_hooks(NULL, NULL, NULL, NULL, NULL, NULL);
 
