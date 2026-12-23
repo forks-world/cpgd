@@ -79,7 +79,27 @@ static pthread_mutex_t archive_progress_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Connection-scoped checkpoint admission fence state */
 static pthread_mutex_t fence_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fence_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t fence_owner_conn_id = 0;
+
+/* Backpressure deferral wakeup condition (woken immediately on maintenance progress) */
+static pthread_mutex_t bp_wait_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bp_wait_cond = PTHREAD_COND_INITIALIZER;
+
+static void
+cond_timedwait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, long ms)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_nsec += ms * 1000000L;
+	while (ts.tv_nsec >= 1000000000L)
+	{
+		ts.tv_sec += 1;
+		ts.tv_nsec -= 1000000000L;
+	}
+	(void) pthread_cond_timedwait(cv, mu, &ts);
+}
 
 /* WAL vacuum wakeup & completion condition */
 static pthread_mutex_t vacuum_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -995,11 +1015,10 @@ execute_rpc_request(int client_fd, PsChannel *ch)
 				return;
 			}
 			record_backpressure_probe(&bp, causes);
-			{
-				struct timespec ts = {0, 500000};	/* 0.5ms */
-
-				nanosleep(&ts, NULL);
-			}
+			pthread_mutex_lock(&bp_wait_mutex);
+			if (!stop_requested)
+				cond_timedwait_ms(&bp_wait_cond, &bp_wait_mutex, 2);
+			pthread_mutex_unlock(&bp_wait_mutex);
 		}
 	}
 
@@ -1085,11 +1104,11 @@ execute_rpc_request(int client_fd, PsChannel *ch)
 		{
 			ps_admission_read_unlock();
 			ps_lifecycle_read_unlock();
-			{
-				struct timespec ts = {0, 200000};	/* 0.2ms */
-
-				nanosleep(&ts, NULL);
-			}
+			pthread_mutex_lock(&fence_mutex);
+			if (!stop_requested &&
+				ps_load_acquire_u64(&daemon_hdr->admission_pending_epoch) == epoch)
+				cond_timedwait_ms(&fence_cond, &fence_mutex, 5);
+			pthread_mutex_unlock(&fence_mutex);
 			continue;
 		}
 		run_request_admitted(ch);
@@ -1112,6 +1131,7 @@ release_conn_fence_if_owned(uint64_t conn_id)
 		ps_store_release_u64(&daemon_hdr->admission_pending_lsn, 0);
 		ps_store_release(&daemon_hdr->admission_fence_owner, 0);
 		fence_owner_conn_id = 0;
+		pthread_cond_broadcast(&fence_cond);
 	}
 	pthread_mutex_unlock(&fence_mutex);
 }
@@ -1305,17 +1325,22 @@ connection_worker(void *arg)
 	int			fd = node->fd;
 	uint64_t	conn_id = node->conn_id;
 	PsChannel  *ch = (PsChannel *) calloc(1, sizeof(PsChannel));
+	CpgdRxBuf	rxbuf;
+	int			rxbuf_ok = 0;
 	int			hello_done = 0;
 
 	if (!ch)
 		goto done;
+	if (cpgd_rxbuf_init(&rxbuf, CPGD_FRAME_HEADER_SIZE + sizeof(CpgdRpcMeta) + PS_IO_UNIT + 256) != 0)
+		goto done;
+	rxbuf_ok = 1;
 
 	while (!stop_requested)
 	{
 		CpgdFrameHeader hdr;
 		uint16_t	resp_flags;
 
-		if (cpgd_recv_frame_header(fd, &hdr, 0, server_stop_check, NULL) != 0)
+		if (cpgd_rxbuf_recv_frame_header(fd, &rxbuf, &hdr, 0, server_stop_check, NULL) != 0)
 			break;
 		if ((hdr.flags & CPGD_FLAG_RESPONSE) != 0)
 			break;
@@ -1327,7 +1352,7 @@ connection_worker(void *arg)
 			CpgdHelloResp resp;
 
 			if (hdr.body_len != sizeof(req) ||
-				cpgd_recv_exact(fd, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
+				cpgd_rxbuf_recv_exact(fd, &rxbuf, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
 				break;
 			if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
 				cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
@@ -1375,15 +1400,15 @@ connection_worker(void *arg)
 					uint32_t	resp_plen;
 
 					if (hdr.body_len < sizeof(req_meta) ||
-						cpgd_recv_exact(fd, &req_meta, sizeof(req_meta),
-										30000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, &req_meta, sizeof(req_meta),
+											  30000, server_stop_check, NULL) != 0)
 						goto done;
 					if (req_meta.payload_len > PS_IO_UNIT ||
 						hdr.body_len != sizeof(req_meta) + req_meta.payload_len)
 						goto done;
 					if (req_meta.payload_len > 0 &&
-						cpgd_recv_exact(fd, ch->data, req_meta.payload_len,
-										30000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, ch->data, req_meta.payload_len,
+											  30000, server_stop_check, NULL) != 0)
 						goto done;
 					if ((hdr.flags & CPGD_FLAG_CRC32C) != 0)
 					{
@@ -1414,7 +1439,7 @@ connection_worker(void *arg)
 					CpgdFenceBeginResp resp;
 
 					if (hdr.body_len != sizeof(req) ||
-						cpgd_recv_exact(fd, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
 						goto done;
 					if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
 						cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
@@ -1448,7 +1473,7 @@ connection_worker(void *arg)
 					CpgdFenceStatusResp resp;
 
 					if (hdr.body_len != sizeof(req) ||
-						cpgd_recv_exact(fd, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
 						goto done;
 					if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
 						cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
@@ -1473,7 +1498,7 @@ connection_worker(void *arg)
 					CpgdFenceStatusResp resp;
 
 					if (hdr.body_len != sizeof(req) ||
-						cpgd_recv_exact(fd, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
 						goto done;
 					if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
 						cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
@@ -1488,6 +1513,7 @@ connection_worker(void *arg)
 						ps_store_release_u64(&daemon_hdr->admission_pending_lsn, 0);
 						ps_store_release(&daemon_hdr->admission_fence_owner, 0);
 						fence_owner_conn_id = 0;
+						pthread_cond_broadcast(&fence_cond);
 						resp.ok = 1;
 					}
 					pthread_mutex_unlock(&fence_mutex);
@@ -1526,7 +1552,7 @@ connection_worker(void *arg)
 					CpgdInspectRelationResp resp;
 
 					if (hdr.body_len != sizeof(req) ||
-						cpgd_recv_exact(fd, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
 						goto done;
 					if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
 						cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
@@ -1546,7 +1572,7 @@ connection_worker(void *arg)
 					CpgdWalVacuumResp *resp;
 
 					if (hdr.body_len != sizeof(req) ||
-						cpgd_recv_exact(fd, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
+						cpgd_rxbuf_recv_exact(fd, &rxbuf, &req, sizeof(req), 5000, server_stop_check, NULL) != 0)
 						goto done;
 					if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
 						cpgd_crc32c(0, &req, sizeof(req)) != hdr.body_crc)
@@ -1583,6 +1609,8 @@ connection_worker(void *arg)
 
 done:
 	release_conn_fence_if_owned(conn_id);
+	if (rxbuf_ok)
+		cpgd_rxbuf_free(&rxbuf);
 	free(ch);
 
 	pthread_mutex_lock(&conns_mutex);
@@ -1655,11 +1683,22 @@ maintenance_worker(void *arg)
 			}
 		}
 
-		if (!ps_core_maintenance())
+		if (ps_core_maintenance())
 		{
-			struct timespec ts = {0, 200000};	/* 200us */
+			pthread_mutex_lock(&bp_wait_mutex);
+			pthread_cond_broadcast(&bp_wait_cond);
+			pthread_mutex_unlock(&bp_wait_mutex);
+		}
+		else
+		{
+			pthread_mutex_lock(&bp_wait_mutex);
+			pthread_cond_broadcast(&bp_wait_cond);
+			pthread_mutex_unlock(&bp_wait_mutex);
+			{
+				struct timespec ts = {0, 200000};	/* 200us */
 
-			nanosleep(&ts, NULL);
+				nanosleep(&ts, NULL);
+			}
 		}
 	}
 
@@ -2176,12 +2215,7 @@ main(int argc, char **argv)
 				break;
 			continue;
 		}
-		if (ep.kind == CPGD_ENDPOINT_TCP)
-		{
-			int			one = 1;
-
-			(void) setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-		}
+		cpgd_tune_socket(cfd, ep.kind == CPGD_ENDPOINT_TCP);
 
 		node = (CpgdConnNode *) calloc(1, sizeof(*node));
 		if (!node)
