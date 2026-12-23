@@ -200,6 +200,7 @@ unit_tests_core = [
   ['pagestore_lifecycle_prune_test', 'tests/pagestore_lifecycle_prune_test.c'],
   ['pagestore_p5_test', 'tests/pagestore_p5_test.c'],
   ['pagestore_viewcap_test', 'tests/pagestore_viewcap_test.c'],
+  ['pagestore_writev_rollback_test', 'tests/pagestore_writev_rollback_test.c'],
 ]
 
 foreach t : unit_tests_core
@@ -238,6 +239,15 @@ pagestore_wal_reclaim_core_test = executable('pagestore_wal_reclaim_core_test',
   install: false,
 )
 test('pagestore_wal_reclaim_core', pagestore_wal_reclaim_core_test, timeout: 120)
+
+pagestore_async_flusher_test = executable('pagestore_async_flusher_test',
+  files('tests/pagestore_async_flusher_test.c') + cpgd_core_sources,
+  include_directories: inc,
+  c_args: ['-DPAGESTORE_ASYNC_FLUSHER_TEST', '-DPAGESTORE_ASSERT_CHECKING'],
+  dependencies: [threads_dep],
+  install: false,
+)
+test('pagestore_async_flusher', pagestore_async_flusher_test, timeout: 120)
 
 # Focused component unit tests
 component_tests = [

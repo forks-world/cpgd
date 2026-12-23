@@ -511,6 +511,28 @@ progress_reply:
 					ch->key.klass == PS_KLASS_READER_SNAPSHOT;
 				int			recovery = ch->is_redo == PS_WRITE_REPLAY_FLOOR;
 
+				if (ch->nblocks > 1 && ch->key.klass == PS_KLASS_RELATION &&
+					!recovery)
+				{
+					uint32_t	failed_idx = 0;
+
+					if (ps_writev_batch(tl, &ch->key, ch->blocknum, ch->data,
+										ch->nblocks, &ch->req_seq,
+										&failed_idx, &reason) != 0)
+					{
+						ch->status = PS_STATUS_ERROR;
+						if (reason == PS_ARTIFACT_REFUSE_RECOVERY_WAL_PROOF)
+						{
+							ch->result = (uint32_t) reason;
+							ch->old_nblocks = failed_idx;
+						}
+						fprintf(stderr, "cpgd: relation write refused timeline=%u rel=%u fork=%u block=%u reason=%d recovery=%d\n",
+								tl, ch->key.relNumber, ch->key.forkNum,
+								ch->blocknum + failed_idx, reason, recovery);
+					}
+					break;
+				}
+
 				for (uint32_t i = 0; i < ch->nblocks; i++)
 				{
 					if ((recovery ?
@@ -549,6 +571,17 @@ progress_reply:
 		case PS_OP_READV:
 			{
 				uint64_t	rl = ch->req_lsn ? ch->req_lsn : UINT64_MAX;
+
+				if (ch->opcode == PS_OP_READV && ch->nblocks > 1 &&
+					ch->key.klass == PS_KLASS_RELATION &&
+					!(ch->is_redo == PS_READ_BRANCH_REDO && ch->req_seq == 0))
+				{
+					if (read_resolve_batch(tl, &ch->key, ch->blocknum,
+										   ch->nblocks, rl, ch->req_seq,
+										   ch->data) < 0)
+						ch->status = PS_STATUS_ERROR;
+					break;
+				}
 
 				for (uint32_t i = 0; i < ch->nblocks; i++)
 				{
@@ -884,6 +917,7 @@ run_request_admitted(PsChannel *ch)
 
 		if (request_is_write(op))
 		{
+			ps_shard_wait_memtable_budget(shard);
 			ps_lock_shard_wr(shard);
 			handle_request(ch);
 			ps_unlock_shard(shard);
@@ -2057,6 +2091,10 @@ main(int argc, char **argv)
 	}
 
 	ps_nshards = nshards;
+	async_memtable_flush = (flush_pages >= 64 &&
+							maintenance_pause_file == NULL &&
+							test_admission_pause_file == NULL &&
+							shutdown_cancel_pause_file == NULL);
 	if (ps_fault_init(store_dir) != 0)
 	{
 		fprintf(stderr, "cpgd: invalid fault configuration\n");

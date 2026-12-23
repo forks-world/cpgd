@@ -59,6 +59,14 @@ typedef struct PsStorage
 	int			(*seg_read) (uint32_t shard, int seg, uint64_t off, void *buf,
 						uint32_t len);
 	int64_t		(*seg_size) (uint32_t shard, int seg);
+	/*
+	 * Optional: shrink an existing segment to len bytes and make the new
+	 * length durable (fsyncing the store directory as well when len == 0 so
+	 * a retained 0-byte placeholder survives a crash without creating a
+	 * segment-ID gap).  Must never extend a segment (return -1, errno = EINVAL)
+	 * and must never create a missing segment (return -1, errno = ENOENT).
+	 */
+	int			(*seg_truncate) (uint32_t shard, int seg, uint64_t len);
 	/* Optional process-local mutation token. All segment mutations must use
 	 * this provider and be serialized by the core's shard/lifecycle fences.
 	 * A changed or failed write/removal must change the token. Return -1 while

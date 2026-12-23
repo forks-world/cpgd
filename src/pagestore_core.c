@@ -242,6 +242,7 @@ uint64_t	forkmeta_reclaim_catchup_bytes;
  * segment-scan recovery that gives versions real segment locations.
  */
 int			use_layers = 1;
+int			async_memtable_flush = 0;
 
 static pthread_t tier_upload_thread;
 static PsLayerDesc tier_upload_candidate;
@@ -254,6 +255,9 @@ static int finish_upload(const PsLayerDesc *candidate);
 static int map_locks_ready;
 static int core_opened;
 static int artifact_io_failed;
+/* Disabled only when PAGESTORE_TEST_CRASH_AFTER_SEG_WRITES is active so torn
+ * header/body crash-injection tests still observe distinct header & body writes. */
+static int seg_write_coalesce_disabled;
 static uint64_t artifact_recovery_seq;
 static pid_t core_pid;
 
@@ -2292,6 +2296,14 @@ typedef struct Shard
 	struct ForkEnt *fork_idx[IDX_BUCKETS];	/* (timeline,key) -> fork size */
 	struct WalIdxEnt *walidx[IDX_BUCKETS];	/* (timeline,key,block) -> WAL lsns */
 	PsMemtable *memtable;		/* staging -> image layers */
+	PsMemtable *imm_memtable;	/* frozen memtable flushing asynchronously */
+	PsMemtable *spare_memtable;	/* warm empty memtable for O(1) swap */
+	uint32_t	imm_seg_id;		/* flush_watermark seg_id for imm_memtable */
+	uint64_t	imm_seg_off;	/* flush_watermark seg_off for imm_memtable */
+	int			imm_coverage_ok; /* !coverage_broken when imm_memtable froze */
+	int			imm_active;		/* 1 while flusher owns imm_memtable */
+	uint32_t	imm_drain_waiters; /* threads draining shard to lock shard_wr */
+	uint32_t	memtable_pages_approx; /* atomic approx count for budget wait */
 	uint32_t	id;					/* shard id [0..ps_nshards) this state belongs to */
 	int			cur_seg;			/* segment id for append cursor */
 	uint64_t	cur_off;			/* append cursor byte offset within cur_seg */
@@ -2302,6 +2314,7 @@ typedef struct Shard
 	int			gc_pending_remove;
 	int			gc_storage_error;	/* sticky fail-closed storage observation */
 	int			gc_debt_unavailable;	/* coverage was intentionally not tracked */
+	int			seg_write_poisoned;	/* sticky fail-closed on unrecoverable batch rollback */
 	int			flush_watermark_valid;
 	int			note_flush_pending;	/* a checkpoint note awaits durability */
 	int			coverage_broken;	/* a record was not staged; do not advance */
@@ -2315,6 +2328,8 @@ typedef struct Shard
 	uint64_t	rr_mem,			/* read-source counters */
 				rr_layer,
 				rr_seg;
+	unsigned char *write_buf;	/* reusable staging buffer for coalesced seg_write */
+	size_t		write_buf_cap;
 } Shard;
 
 static Shard g_shards[MAX_SHARDS];
@@ -2974,7 +2989,9 @@ alloc_layer_id(void *ctx)
 		s = &g_shards[0];
 	do
 	{
-		id = layer_id(s->id, s->next_layer_id++);
+		uint64_t	local_id = __atomic_fetch_add(&s->next_layer_id, 1, __ATOMIC_RELAXED);
+
+		id = layer_id(s->id, local_id);
 		exists = ps_layer_store->layer_exists_local ?
 			ps_layer_store->layer_exists_local(id) : 0;
 	} while (exists > 0);
@@ -3024,28 +3041,31 @@ mark_legacy_shard_zero_layers(void)
 	return 0;
 }
 
-static int
-flush_memtable(Shard *s, uint32_t seg_id, uint64_t seg_off)
+static void
+normalize_flush_watermark(uint32_t *seg_id, uint64_t *seg_off)
 {
-	int			rc;
+	/*
+	 * A retired segment uses cur_off == segment_size as an in-memory sentinel
+	 * even though the physical file may be shorter than segment_size.  Advance
+	 * the durable watermark to (seg_id + 1, 0) so recover() does not reject a
+	 * shorter retired file on reopen (seg_bytes < off) and GC sees the retired
+	 * segment as covered.
+	 */
+	if (segment_size != 0 && *seg_off >= segment_size &&
+		*seg_id < (uint32_t) INT_MAX)
+	{
+		(*seg_id)++;
+		*seg_off = 0;
+	}
+}
+
+/* Caller holds shard_wr(s->id) and map_wr. */
+static void
+apply_flush_watermark_inmem(Shard *s, uint32_t seg_id, uint64_t seg_off)
+{
 	uint32_t	old_boundary = s->flush_watermark_valid ?
 		s->flush_watermark.seg_id : 0;
 
-	if (!s->memtable || ps_memtable_count(s->memtable) == 0)
-		return 0;
-	rc = ps_memtable_flush(s->memtable, alloc_layer_id, record_layer, s);
-	if (rc != 0)
-	{
-		s->coverage_broken = 1;
-		return -1;
-	}
-	if (s->coverage_broken)
-		return 0;
-	if (ps_manifest_set_flush_watermark(s->id, seg_id, seg_off) != 0)
-	{
-		s->coverage_broken = 1;
-		return -1;
-	}
 	/* Keep the disabled controller off the per-segment metadata path.  Once a
 	 * newly covered range is skipped, its debt cannot be reconstructed without
 	 * a historical scan, so a later runtime enable must fail closed until the
@@ -3077,7 +3097,500 @@ flush_memtable(Shard *s, uint32_t seg_id, uint64_t seg_off)
 		s->note_flush_pending = 0;
 		page_prune_mark_all_due_locked();	/* advisory flags; callers hold map-wr */
 	}
+}
+
+static int
+finish_flush_watermark(Shard *s, uint32_t seg_id, uint64_t seg_off)
+{
+	if (s->coverage_broken)
+		return 0;
+	normalize_flush_watermark(&seg_id, &seg_off);
+	if (ps_manifest_set_flush_watermark(s->id, seg_id, seg_off) != 0)
+	{
+		s->coverage_broken = 1;
+		return -1;
+	}
+	apply_flush_watermark_inmem(s, seg_id, seg_off);
 	return 0;
+}
+
+static int
+flush_memtable(Shard *s, uint32_t seg_id, uint64_t seg_off)
+{
+	int			rc;
+
+	/* Synchronous flush_memtable() must never run while an older frozen
+	 * imm_memtable is still in flight for this shard: doing so would publish
+	 * a newer flush_watermark ahead of the older frozen memtable. */
+	PS_ASSERT(__atomic_load_n(&s->imm_active, __ATOMIC_ACQUIRE) == 0);
+	if (__atomic_load_n(&s->imm_active, __ATOMIC_ACQUIRE) != 0)
+	{
+		s->coverage_broken = 1;
+		return -1;
+	}
+	if (!s->memtable || ps_memtable_count(s->memtable) == 0)
+		return 0;
+	rc = ps_memtable_flush(s->memtable, alloc_layer_id, record_layer, s);
+	__atomic_store_n(&s->memtable_pages_approx,
+					 ps_memtable_count(s->memtable), __ATOMIC_RELEASE);
+	if (rc != 0)
+	{
+		s->coverage_broken = 1;
+		return -1;
+	}
+	return finish_flush_watermark(s, seg_id, seg_off);
+}
+
+/* ---------------- Async background memtable flusher ----------------
+ * Lock order: lifecycle -> admission -> shard -> map -> flusher_lock ->
+ * lifecycle_turnstile (leaf mutex).
+ * Phase A builds & seals image layers from an immutable memtable with ZERO
+ * shard/map locks held; Phase B1 persists manifest updates under map_wr only;
+ * Phase B2 acquires shard_wr -> map_wr only for the short in-memory publish
+ * and memtable recycle/swap.  Burst writes automatically coalesce into the
+ * next active memtable while Phase A runs in parallel.
+ */
+static pthread_mutex_t flusher_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flusher_work_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t flusher_done_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t flusher_thread;
+static int	flusher_running;
+static int	flusher_stop;
+static int	flusher_drain_waiters;
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+static PsAsyncFlusherHook flusher_before_phase_a_hook;
+static void *flusher_before_phase_a_arg;
+static PsAsyncFlusherHook flusher_before_phase_b2_hook;
+static void *flusher_before_phase_b2_arg;
+static PsAsyncFlusherHook flusher_drain_before_shard_lock_hook;
+static void *flusher_drain_before_shard_lock_arg;
+#endif
+
+static void *
+memtable_flusher_worker(void *arg)
+{
+	uint32_t	ns = core_shards();
+	uint32_t	next_shard = 0;
+
+	(void) arg;
+	for (;;)
+	{
+		Shard	   *target = NULL;
+		PsMemtable *mt = NULL;
+		uint32_t	seg_id = 0;
+		uint64_t	seg_off = 0;
+		int			cov_ok = 0;
+		PsLayerDesc *descs = NULL;
+		uint32_t	ndescs = 0;
+		int			build_rc;
+		int			commit_rc = 0;
+		int			wm_committed = 0;
+		uint32_t	wm_seg_id = 0;
+		uint64_t	wm_seg_off = 0;
+		int			released_imm = 0;
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		PsAsyncFlusherHook hook_fn = NULL;
+		void	   *hook_arg = NULL;
+#endif
+
+		pthread_mutex_lock(&flusher_lock);
+		for (;;)
+		{
+			for (uint32_t off = 0; off < ns; off++)
+			{
+				uint32_t	sh = (next_shard + off) % ns;
+
+				if (g_shards[sh].imm_active)
+				{
+					target = &g_shards[sh];
+					mt = target->imm_memtable;
+					seg_id = target->imm_seg_id;
+					seg_off = target->imm_seg_off;
+					cov_ok = target->imm_coverage_ok;
+					next_shard = (sh + 1u) % ns;
+					break;
+				}
+			}
+			if (target != NULL || flusher_stop)
+				break;
+			pthread_cond_wait(&flusher_work_cond, &flusher_lock);
+		}
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		if (target != NULL)
+		{
+			hook_fn = flusher_before_phase_a_hook;
+			hook_arg = flusher_before_phase_a_arg;
+		}
+#endif
+		pthread_mutex_unlock(&flusher_lock);
+
+		if (target == NULL)
+			break;
+
+		/* Adopt the lifecycle-read reservation transferred at imm_active
+		 * 0 -> 1 handoff (or carried across a chain-swap).  Taking
+		 * ps_lifecycle_read_lock() here would 3-way deadlock when a lifecycle
+		 * reader waits in drain/budget-wait while a lifecycle writer queues
+		 * on lifecycle_turnstile. */
+		ps_lifecycle_read_adopt_reserved();
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		if (hook_fn != NULL)
+			hook_fn(target->id, hook_arg);
+#endif
+		build_rc = ps_memtable_build_layers(mt, alloc_layer_id, target,
+											&descs, &ndescs);
+
+		/* Phase B1: persist manifest ADD_LAYER + SET_FLUSH_WATERMARK under
+		 * map_wr ONLY (zero shard_wr held across manifest fsyncs so concurrent
+		 * shard writers & readers never stall on manifest I/O). */
+		wm_seg_id = seg_id;
+		wm_seg_off = seg_off;
+		ps_lock_map_wr();
+		if (build_rc == 0 && !ps_manifest_poisoned())
+		{
+			uint32_t	d;
+
+			for (d = 0; d < ndescs; d++)
+			{
+				if (!ps_timeline_live(descs[d].timeline))
+				{
+					(void) ps_layer_store->delete_local_layer(&descs[d]);
+					continue;
+				}
+				if (record_layer(target, &descs[d]) != 0)
+				{
+					commit_rc = -1;
+					for (uint32_t rem = d + 1; rem < ndescs; rem++)
+						(void) ps_layer_store->delete_local_layer(&descs[rem]);
+					break;
+				}
+			}
+			if (commit_rc == 0 && cov_ok)
+			{
+				normalize_flush_watermark(&wm_seg_id, &wm_seg_off);
+				if (ps_manifest_set_flush_watermark(target->id, wm_seg_id,
+													wm_seg_off) == 0)
+					wm_committed = 1;
+				else
+					commit_rc = -1;
+			}
+		}
+		else
+		{
+			commit_rc = -1;
+			for (uint32_t d = 0; d < ndescs; d++)
+				(void) ps_layer_store->delete_local_layer(&descs[d]);
+		}
+		free(descs);
+		ps_unlock_map();
+
+		ps_memtable_clear(mt);
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		pthread_mutex_lock(&flusher_lock);
+		hook_fn = flusher_before_phase_b2_hook;
+		hook_arg = flusher_before_phase_b2_arg;
+		pthread_mutex_unlock(&flusher_lock);
+		if (hook_fn != NULL)
+			hook_fn(target->id, hook_arg);
+#endif
+
+		/* Phase B2: brief in-memory publish + memtable recycle/swap under
+		 * canonical shard_wr -> map_wr lock order (zero disk I/O). */
+		ps_lock_shard_wr(target->id);
+		ps_lock_map_wr();
+		if (commit_rc != 0)
+			target->coverage_broken = 1;
+		else if (wm_committed)
+			apply_flush_watermark_inmem(target, wm_seg_id, wm_seg_off);
+		ps_unlock_map();
+
+		pthread_mutex_lock(&flusher_lock);
+		if (commit_rc == 0 && !flusher_stop &&
+			flusher_drain_waiters == 0 && target->imm_drain_waiters == 0 &&
+			!ps_manifest_poisoned() &&
+			target->memtable != NULL && ps_memtable_full(target->memtable))
+		{
+			/* Chain-swap (imm_active stays 1 -> 1): existing lifecycle-read
+			 * reservation transfers directly to the next flush of target. */
+			target->imm_memtable = target->memtable;
+			target->imm_seg_id = (uint32_t) target->cur_seg;
+			target->imm_seg_off = target->cur_off;
+			target->imm_coverage_ok = !target->coverage_broken;
+			target->memtable = mt;
+			__atomic_store_n(&target->memtable_pages_approx, 0, __ATOMIC_RELEASE);
+			pthread_cond_broadcast(&flusher_done_cond);
+		}
+		else
+		{
+			target->imm_memtable = NULL;
+			__atomic_store_n(&target->imm_active, 0, __ATOMIC_RELEASE);
+			if (target->spare_memtable == NULL)
+				target->spare_memtable = mt;
+			else
+				ps_memtable_destroy(mt);
+			released_imm = 1;
+			pthread_cond_broadcast(&flusher_done_cond);
+		}
+		pthread_mutex_unlock(&flusher_lock);
+
+		ps_unlock_shard(target->id);
+		if (released_imm)
+			ps_lifecycle_read_release_reserved();
+	}
+	return NULL;
+}
+
+static void
+ps_flusher_start(void)
+{
+	if (!async_memtable_flush || !use_layers)
+		return;
+	pthread_mutex_lock(&flusher_lock);
+	flusher_stop = 0;
+	flusher_drain_waiters = 0;
+	if (pthread_create(&flusher_thread, NULL, memtable_flusher_worker, NULL) == 0)
+		__atomic_store_n(&flusher_running, 1, __ATOMIC_RELEASE);
+	else
+		__atomic_store_n(&flusher_running, 0, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&flusher_lock);
+}
+
+static void
+ps_flusher_stop_and_join(void)
+{
+	int			was_running;
+
+	pthread_mutex_lock(&flusher_lock);
+	was_running = flusher_running;
+	if (was_running)
+	{
+		flusher_stop = 1;
+		pthread_cond_broadcast(&flusher_work_cond);
+		pthread_cond_broadcast(&flusher_done_cond);
+	}
+	pthread_mutex_unlock(&flusher_lock);
+
+	if (was_running)
+	{
+		pthread_join(flusher_thread, NULL);
+		pthread_mutex_lock(&flusher_lock);
+		__atomic_store_n(&flusher_running, 0, __ATOMIC_RELEASE);
+		flusher_stop = 0;
+		pthread_cond_broadcast(&flusher_done_cond);
+		pthread_mutex_unlock(&flusher_lock);
+	}
+}
+
+static void __attribute__((unused))
+ps_flusher_drain_shard(uint32_t shard)
+{
+	if (!__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE) ||
+		shard >= core_shards())
+		return;
+	pthread_mutex_lock(&flusher_lock);
+	flusher_drain_waiters++;
+	while (flusher_running && g_shards[shard].imm_active)
+		pthread_cond_wait(&flusher_done_cond, &flusher_lock);
+	flusher_drain_waiters--;
+	pthread_mutex_unlock(&flusher_lock);
+}
+
+/*
+ * Drain any in-flight async flush for `shard` and return holding
+ * shard_wr(shard) with g_shards[shard].imm_active == 0 guaranteed.
+ *
+ * Holding imm_drain_waiters > 0 across unlock(flusher_lock) -> lock(shard_wr)
+ * prevents concurrent writers from starting a new async handoff before we
+ * acquire shard_wr, while letting them safely fall through to synchronous
+ * flush_memtable() under shard_wr (zero lock-order inversion or livelock).
+ *
+ * Returns 1 holding shard_wr(shard) with imm_active == 0, or 0 unlocked if
+ * imm_active is still nonzero after the flusher has stopped.
+ */
+static int
+ps_flusher_drain_and_lock_shard(uint32_t shard)
+{
+	Shard	   *s;
+
+	if (shard >= core_shards())
+		return 0;
+	if (!__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE))
+	{
+		ps_lock_shard_wr(shard);
+		if (__atomic_load_n(&g_shards[shard].imm_active, __ATOMIC_ACQUIRE) != 0)
+		{
+			ps_unlock_shard(shard);
+			return 0;
+		}
+		return 1;
+	}
+	s = &g_shards[shard];
+	for (;;)
+	{
+		int			still_active;
+		int			running;
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		PsAsyncFlusherHook hook_fn;
+		void	   *hook_arg;
+#endif
+
+		pthread_mutex_lock(&flusher_lock);
+		s->imm_drain_waiters++;
+		while (flusher_running && s->imm_active)
+			pthread_cond_wait(&flusher_done_cond, &flusher_lock);
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		hook_fn = flusher_drain_before_shard_lock_hook;
+		hook_arg = flusher_drain_before_shard_lock_arg;
+#endif
+		pthread_mutex_unlock(&flusher_lock);
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+		if (hook_fn != NULL)
+			hook_fn(shard, hook_arg);
+#endif
+		ps_lock_shard_wr(shard);
+
+		pthread_mutex_lock(&flusher_lock);
+		s->imm_drain_waiters--;
+		still_active = s->imm_active;
+		running = flusher_running;
+		pthread_mutex_unlock(&flusher_lock);
+
+		if (!still_active)
+			return 1;
+		ps_unlock_shard(shard);
+		if (!running)
+			return 0;
+	}
+}
+
+static void
+ps_flusher_drain_all(void)
+{
+	uint32_t	ns = core_shards();
+
+	if (!__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE))
+		return;
+	pthread_mutex_lock(&flusher_lock);
+	flusher_drain_waiters++;
+	for (;;)
+	{
+		int			busy = 0;
+
+		if (!flusher_running)
+			break;
+		for (uint32_t sh = 0; sh < ns; sh++)
+			if (g_shards[sh].imm_active)
+				busy = 1;
+		if (!busy)
+			break;
+		pthread_cond_wait(&flusher_done_cond, &flusher_lock);
+	}
+	flusher_drain_waiters--;
+	pthread_mutex_unlock(&flusher_lock);
+}
+
+static int
+ps_flusher_any_active(void)
+{
+	uint32_t	ns = core_shards();
+
+	for (uint32_t sh = 0; sh < ns; sh++)
+		if (__atomic_load_n(&g_shards[sh].imm_active, __ATOMIC_ACQUIRE) != 0)
+			return 1;
+	return 0;
+}
+
+void
+ps_shard_wait_memtable_budget(uint32_t shard)
+{
+	Shard	   *s;
+	uint32_t	limit;
+
+	if (!__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE) ||
+		shard >= core_shards())
+		return;
+	s = &g_shards[shard];
+	limit = (uint32_t) flush_pages * 16u;
+	if (limit < 4096u)
+		limit = 4096u;
+	if (__atomic_load_n(&s->memtable_pages_approx, __ATOMIC_RELAXED) < limit)
+		return;
+	pthread_mutex_lock(&flusher_lock);
+	while (flusher_running && !flusher_stop && s->imm_active &&
+		   __atomic_load_n(&s->memtable_pages_approx, __ATOMIC_ACQUIRE) >= limit)
+		pthread_cond_wait(&flusher_done_cond, &flusher_lock);
+	pthread_mutex_unlock(&flusher_lock);
+}
+
+/* Caller holds shard_wr(s->id) and (when flusher_running) lifecycle-rd.
+ * Hands off a full memtable to the background flusher in O(1) when async
+ * flushing is enabled, or flushes synchronously when imm_active == 0. */
+static void
+maybe_flush_memtable_locked(Shard *s)
+{
+	if (!s->memtable || !ps_memtable_full(s->memtable))
+		return;
+	if (__atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE))
+	{
+		pthread_mutex_lock(&flusher_lock);
+		if (s->imm_active)
+		{
+			/* Background flusher owns imm_memtable (even during shutdown,
+			 * drain, or manifest poison).  NEVER fall through to synchronous
+			 * flush_memtable() while imm_active != 0, or the newer active
+			 * memtable's watermark would commit ahead of imm_memtable. */
+			pthread_mutex_unlock(&flusher_lock);
+			return;
+		}
+		if (ps_manifest_poisoned())
+		{
+			pthread_mutex_unlock(&flusher_lock);
+			return;
+		}
+		if (flusher_running && !flusher_stop && s->imm_drain_waiters == 0)
+		{
+			PsMemtable *next_mt = s->spare_memtable;
+
+			if (next_mt != NULL)
+				s->spare_memtable = NULL;
+			else
+			{
+				uint32_t	thresh = ps_memtable_threshold(s->memtable);
+
+				next_mt = ps_memtable_create(page_size,
+											 thresh ? thresh : (uint32_t) flush_pages);
+			}
+			if (next_mt != NULL)
+			{
+				/* Reserve lifecycle-read ownership BEFORE publishing
+				 * imm_active = 1 / signaling flusher_work_cond so the worker
+				 * adopts an already-counted token.  Lock order
+				 * flusher_lock -> lifecycle_turnstile is safe (leaf mutex). */
+				ps_lifecycle_read_reserve();
+				s->imm_memtable = s->memtable;
+				s->imm_seg_id = (uint32_t) s->cur_seg;
+				s->imm_seg_off = s->cur_off;
+				s->imm_coverage_ok = !s->coverage_broken;
+				__atomic_store_n(&s->imm_active, 1, __ATOMIC_RELEASE);
+				s->memtable = next_mt;
+				__atomic_store_n(&s->memtable_pages_approx, 0,
+								 __ATOMIC_RELEASE);
+				pthread_cond_signal(&flusher_work_cond);
+				pthread_mutex_unlock(&flusher_lock);
+				return;
+			}
+		}
+		pthread_mutex_unlock(&flusher_lock);
+	}
+	if (ps_manifest_poisoned())
+		return;
+	/* Synchronous path (unit tests, flush_pages < 64, drain-waiter exclusion,
+	 * flusher stopping with imm_active == 0, or OOM fallback). */
+	ps_lock_map_wr();
+	flush_memtable(s, (uint32_t) s->cur_seg, s->cur_off);
+	ps_unlock_map();
 }
 
 /* ===================== compaction & GC (LSM phase 3) =================== */
@@ -6670,6 +7183,9 @@ free_page_fork_indexes(void)
 			s->page_idx[bucket] = NULL;
 			s->fork_idx[bucket] = NULL;
 		}
+		free(s->write_buf);
+		s->write_buf = NULL;
+		s->write_buf_cap = 0;
 	}
 }
 
@@ -8384,14 +8900,18 @@ page_remove_compacted_versions(uint32_t timeline, const PsImgRec *recs,
 int
 ps_test_resize_empty_memtable(uint32_t shard, uint32_t threshold)
 {
-	PsMemtable *replacement, *old;
+	PsMemtable *replacement, *old, *old_spare = NULL;
 
 	if (shard >= core_shards() || threshold == 0)
 		return -1;
 	replacement = ps_memtable_create(page_size, threshold);
 	if (replacement == NULL)
 		return -1;
-	ps_lock_shard_wr(shard);
+	if (!ps_flusher_drain_and_lock_shard(shard))
+	{
+		ps_memtable_destroy(replacement);
+		return -1;
+	}
 	old = g_shards[shard].memtable;
 	if (old == NULL || ps_memtable_count(old) != 0)
 	{
@@ -8399,9 +8919,14 @@ ps_test_resize_empty_memtable(uint32_t shard, uint32_t threshold)
 		ps_memtable_destroy(replacement);
 		return -1;
 	}
+	pthread_mutex_lock(&flusher_lock);
+	old_spare = g_shards[shard].spare_memtable;
+	g_shards[shard].spare_memtable = NULL;
 	g_shards[shard].memtable = replacement;
+	pthread_mutex_unlock(&flusher_lock);
 	ps_unlock_shard(shard);
 	ps_memtable_destroy(old);
+	ps_memtable_destroy(old_spare);
 	return 0;
 }
 
@@ -19295,6 +19820,7 @@ timeline_delete_publish_ready(uint32_t timeline, int *proof_pending)
 	if (__atomic_load_n(&gc_remote_state, __ATOMIC_ACQUIRE) != 0 ||
 		__atomic_load_n(&tier_upload_state, __ATOMIC_ACQUIRE) != 0 ||
 		__atomic_load_n(&evict_local_state, __ATOMIC_ACQUIRE) != 0 ||
+		ps_flusher_any_active() ||
 		fork_meta_pending_load(&fork_meta_snapshot_gc_pending))
 		return 0;
 	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
@@ -19383,7 +19909,8 @@ timeline_delete_publish_one(int *proof_pending)
 	 * retries publication. */
 	if (__atomic_load_n(&gc_remote_state, __ATOMIC_ACQUIRE) == 1 ||
 		__atomic_load_n(&tier_upload_state, __ATOMIC_ACQUIRE) == 1 ||
-		__atomic_load_n(&evict_local_state, __ATOMIC_ACQUIRE) == 1)
+		__atomic_load_n(&evict_local_state, __ATOMIC_ACQUIRE) == 1 ||
+		ps_flusher_any_active())
 		return 0;
 
 	if (ps_lifecycle_write_lock() != 0)
@@ -22242,6 +22769,21 @@ append_page_raw_outcome(uint32_t timeline, const PsKey *key, uint32_t block,
 	return rc;
 }
 
+static unsigned char *
+shard_write_buf(Shard *s, size_t need)
+{
+	if (s->write_buf_cap < need)
+	{
+		unsigned char *nb = realloc(s->write_buf, need);
+
+		if (!nb)
+			return NULL;
+		s->write_buf = nb;
+		s->write_buf_cap = need;
+	}
+	return s->write_buf;
+}
+
 static int
 append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 				 const unsigned char *page, uint64_t version, uint64_t floor_lsn,
@@ -22279,8 +22821,13 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 		*outcome = PS_APPEND_REFUSED_INVALID;
 		return -1;
 	}
-	admission_seq = admission_seq_alloc();
 	s = shard_for(key);
+	if (s->seg_write_poisoned)
+	{
+		*outcome = PS_APPEND_IO_FAILED;
+		return -1;
+	}
+	admission_seq = admission_seq_alloc();
 	if (admission_seq != 0 && key->klass == PS_KLASS_RELATION &&
 		__atomic_load_n(&prune_diagnostic_windows, __ATOMIC_ACQUIRE) != 0)
 		__atomic_fetch_add(&s->prune_relation_page_admissions, 1, __ATOMIC_ACQ_REL);
@@ -22294,17 +22841,21 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 
 	/* A branch-local version written after the branch snapshot must not become
 	 * visible AT that snapshot merely because copied bytes retain an older
-	 * source LSN.  The first representable local position is branch_lsn + 1. */
-	ps_lock_map_rd();
-	if (timeline_has_parent(timeline))
+	 * source LSN.  The first representable local position is branch_lsn + 1.
+	 * Timeline 0 is the immutable root timeline and never has a parent. */
+	if (timeline != 0)
 	{
-		branch_floor = timelines[timeline].branch_lsn;
-		if (branch_floor < UINT64_MAX)
-			branch_floor++;
-		if (branch_floor > growth_floor)
-			growth_floor = branch_floor;
+		ps_lock_map_rd();
+		if (timeline_has_parent(timeline))
+		{
+			branch_floor = timelines[timeline].branch_lsn;
+			if (branch_floor < UINT64_MAX)
+				branch_floor++;
+			if (branch_floor > growth_floor)
+				growth_floor = branch_floor;
+		}
+		ps_unlock_map();
 	}
-	ps_unlock_map();
 
 	/*
 	 * A materializer flushing replayed pages writes them at their historical
@@ -22775,35 +23326,67 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 		s->cur_off = 0;
 	}
 
-	/* write header then page bytes contiguously at the append cursor */
-	if (ordered_record)
-	{
-		bound_hdr.hdr = hdr;
-		bound_hdr.order_id = order_id;
-		bound_hdr.admission_seq = admission_seq;
-		if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
-								  &bound_hdr, sizeof(bound_hdr)) != 0)
-		{
-			*outcome = PS_APPEND_IO_FAILED;
-			return -1;
-		}
-	}
-	else
-	{
-		admission_hdr.hdr = hdr;
-		admission_hdr.admission_seq = admission_seq;
-		if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
-								  &admission_hdr, sizeof(admission_hdr)) != 0)
-		{
-			*outcome = PS_APPEND_IO_FAILED;
-			return -1;
-		}
-	}
+	/* write header + page bytes contiguously in one seg_write() */
 	data_off = s->cur_off + header_size;
-	if (ps_storage->seg_write(s->id, s->cur_seg, data_off, page, page_size) != 0)
 	{
-		*outcome = PS_APPEND_IO_FAILED;
-		return -1;
+		unsigned char *recbuf = seg_write_coalesce_disabled ? NULL :
+			shard_write_buf(s, (size_t) reclen);
+
+		if (recbuf)
+		{
+			if (ordered_record)
+			{
+				bound_hdr.hdr = hdr;
+				bound_hdr.order_id = order_id;
+				bound_hdr.admission_seq = admission_seq;
+				memcpy(recbuf, &bound_hdr, sizeof(bound_hdr));
+			}
+			else
+			{
+				admission_hdr.hdr = hdr;
+				admission_hdr.admission_seq = admission_seq;
+				memcpy(recbuf, &admission_hdr, sizeof(admission_hdr));
+			}
+			memcpy(recbuf + header_size, page, page_size);
+			if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
+									  recbuf, (size_t) reclen) != 0)
+			{
+				*outcome = PS_APPEND_IO_FAILED;
+				return -1;
+			}
+		}
+		else
+		{
+			if (ordered_record)
+			{
+				bound_hdr.hdr = hdr;
+				bound_hdr.order_id = order_id;
+				bound_hdr.admission_seq = admission_seq;
+				if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
+										  &bound_hdr, sizeof(bound_hdr)) != 0)
+				{
+					*outcome = PS_APPEND_IO_FAILED;
+					return -1;
+				}
+			}
+			else
+			{
+				admission_hdr.hdr = hdr;
+				admission_hdr.admission_seq = admission_seq;
+				if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
+										  &admission_hdr, sizeof(admission_hdr)) != 0)
+				{
+					*outcome = PS_APPEND_IO_FAILED;
+					return -1;
+				}
+			}
+			if (ps_storage->seg_write(s->id, s->cur_seg, data_off,
+									  page, page_size) != 0)
+			{
+				*outcome = PS_APPEND_IO_FAILED;
+				return -1;
+			}
+		}
 	}
 
 	/*
@@ -22854,16 +23437,9 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 							(uint32_t) s->cur_seg,
 							data_off, flags) != 0)
 			s->coverage_broken = 1;
-		if (ps_memtable_full(s->memtable))
-		{
-			/* A flush mutates the cross-shard
-			 * ps_layer_map, so take map_lock here -- only on the rare flush, not
-			 * on every write.  The caller already holds this shard's write lock,
-			 * preserving the shard -> map order. */
-			ps_lock_map_wr();
-			flush_memtable(s, (uint32_t) s->cur_seg, s->cur_off);
-			ps_unlock_map();
-		}
+		__atomic_store_n(&s->memtable_pages_approx,
+						 ps_memtable_count(s->memtable), __ATOMIC_RELEASE);
+		maybe_flush_memtable_locked(s);
 	}
 	else if (s->memtable)
 		s->coverage_broken = 1;
@@ -22904,6 +23480,408 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 		fork_grow_apply(timeline, key, block + 1, hdr_grow_lsn, admission_seq);
 	if (out_admission_seq)
 		*out_admission_seq = admission_seq;
+	return 0;
+}
+
+#define PS_WRITEV_BATCH_MAX 32u
+
+/*
+ * Clean up or invalidate any bytes persisted by a failed ps_writev_batch()
+ * seg_write() before returning -1, so a later shorter write cannot reuse the
+ * cursor and leave surviving records from the failed batch visible to recovery.
+ *
+ * Caller holds shard s's write lock; buf has at least write_len bytes.
+ */
+static void
+ps_writev_rollback_tail(Shard *s, int prev_seg, uint64_t prev_off,
+						int target_seg, uint64_t target_off,
+						unsigned char *buf, uint32_t write_len)
+{
+	int64_t		seg_bytes = -1;
+
+	/* Path A: physical truncation + durability via seg_truncate(). */
+	if (ps_storage->seg_truncate != NULL)
+	{
+		errno = 0;
+		if (ps_storage->seg_truncate(s->id, target_seg, target_off) == 0)
+		{
+			/*
+			 * The failed-batch tail is physically gone and fsynced (along with
+			 * the store directory when target_off == 0).  target_seg exists as
+			 * a gap-free file of exact length target_off, so reusing the cursor
+			 * cannot expose any failed-batch bytes.
+			 */
+			s->cur_seg = target_seg;
+			s->cur_off = target_off;
+			return;
+		}
+		if (errno == ENOENT)
+		{
+			if (target_off == 0)
+			{
+				/* Path B: new segment was never created; restore prior cursor
+				 * so the next write retries target_seg without a gap. */
+				s->cur_seg = prev_seg;
+				s->cur_off = prev_off;
+				return;
+			}
+			/* target_off > 0 && ENOENT: active segment vanished -- fail closed. */
+			goto fail_closed;
+		}
+		/* Non-ENOENT seg_truncate failure: fall through to Path C. */
+	}
+
+	/* Path C: seg_truncate unavailable or failed; inspect physical length. */
+	if (ps_storage->seg_size == NULL)
+		goto fail_closed;
+
+	errno = 0;
+	seg_bytes = ps_storage->seg_size(s->id, target_seg);
+	if (seg_bytes < 0)
+	{
+		if (target_off == 0 && errno == ENOENT)
+		{
+			/* Path B (no seg_truncate): segment was never created. */
+			s->cur_seg = prev_seg;
+			s->cur_off = prev_off;
+			return;
+		}
+		goto fail_closed;
+	}
+	if ((uint64_t) seg_bytes < target_off)
+		goto fail_closed;
+	if ((uint64_t) seg_bytes == target_off)
+	{
+		/* Nothing past target_off exists on disk; safe to keep cursor. */
+		s->cur_seg = target_seg;
+		s->cur_off = target_off;
+		return;
+	}
+
+	/*
+	 * Bytes exist past target_off.  Zero the entire region this failed batch
+	 * could have written (clamped to the physical tail so we never extend a
+	 * POSIX file and never touch beyond write_len on preallocated SPDK
+	 * regions), make it durable when sync() is safe under a single shard lock,
+	 * and mandatorily retire target_seg so no subsequent write can reuse
+	 * target_off.
+	 */
+	{
+		uint64_t	tail_bytes = (uint64_t) seg_bytes - target_off;
+		uint32_t	zero_len = tail_bytes < write_len ?
+			(uint32_t) tail_bytes : write_len;
+
+		memset(buf, 0, zero_len);
+		if (ps_storage->seg_write(s->id, target_seg, target_off,
+								  buf, zero_len) != 0)
+			goto fail_closed;
+		if (!ps_storage->sync_needs_write_lock && ps_storage->sync != NULL &&
+			ps_storage->sync() != 0)
+			goto fail_closed;
+		s->cur_seg = target_seg;
+		s->cur_off = segment_size;
+		return;
+	}
+
+fail_closed:
+	/*
+	 * Path D: unrecoverable rollback/invalidation failure.  Retire target_seg
+	 * and poison this shard so subsequent writes fail closed until reopen
+	 * instead of diverging live state from recovery.
+	 */
+	s->cur_seg = target_seg;
+	s->cur_off = segment_size;
+	s->seg_write_poisoned = 1;
+}
+
+int
+ps_writev_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
+				const unsigned char *pages, uint32_t nblocks,
+				uint64_t *out_last_admission_seq, uint32_t *out_failed_idx,
+				PsArtifactRefuseReason *reason_out)
+{
+	Shard	   *s;
+	uint64_t	branch_floor = 0;
+	const uint64_t header_size = sizeof(SegRecHdrAdmission);
+	const uint64_t reclen = header_size + page_size;
+	uint32_t	i = 0;
+
+	if (reason_out)
+		*reason_out = PS_ARTIFACT_REFUSE_NONE;
+	if (out_failed_idx)
+		*out_failed_idx = 0;
+	if (!core_process_valid())
+	{
+		if (reason_out)
+			*reason_out = PS_ARTIFACT_REFUSE_INVALID;
+		return -1;
+	}
+	s = shard_for(key);
+	if (s->seg_write_poisoned)
+	{
+		if (reason_out)
+			*reason_out = PS_ARTIFACT_REFUSE_STORE_RECORD;
+		return -1;
+	}
+	if (key->klass != PS_KLASS_RELATION || seg_write_coalesce_disabled)
+	{
+		for (i = 0; i < nblocks; i++)
+		{
+			if (ps_artifact_write(timeline, key, start_block + i,
+								  pages + (size_t) i * page_size, 0, 0,
+								  out_last_admission_seq, reason_out) != 0)
+			{
+				if (out_failed_idx)
+					*out_failed_idx = i;
+				return -1;
+			}
+		}
+		return 0;
+	}
+
+	if (timeline != 0)
+	{
+		ps_lock_map_rd();
+		if (timeline_has_parent(timeline))
+		{
+			branch_floor = timelines[timeline].branch_lsn;
+			if (branch_floor < UINT64_MAX)
+				branch_floor++;
+		}
+		ps_unlock_map();
+	}
+
+	while (i < nblocks)
+	{
+		ForkEnt    *fe = fork_find(timeline, key);
+		uint64_t	growth_floor = fe ? fe->last_def_lsn : 0;
+		const unsigned char *first_pg = pages + (size_t) i * page_size;
+		uint64_t	first_ver = page_lsn(first_pg);
+		int			poisoned = ps_manifest_poisoned();
+		uint32_t	room = 0;
+		int			target_seg;
+		uint64_t	target_off;
+		uint32_t	max_batch;
+		uint64_t	seg_avail;
+		uint32_t	blk_avail;
+		uint64_t	batch_lsn[PS_WRITEV_BATCH_MAX];
+		uint64_t	batch_seq[PS_WRITEV_BATCH_MAX];
+		uint32_t	batch_n = 0;
+		unsigned char *buf;
+
+		int			async_mt = __atomic_load_n(&flusher_running, __ATOMIC_ACQUIRE);
+
+		if (branch_floor > growth_floor)
+			growth_floor = branch_floor;
+
+		if (s->memtable && !poisoned && !async_mt)
+			room = ps_memtable_room(s->memtable);
+
+		/* Non-batchable page: ordered/WAL-less, below growth_floor, block
+		 * overflow, tiny segment_size, or already-full sync memtable -> fallback. */
+		if (first_ver == 0 || first_ver < growth_floor ||
+			reclen > segment_size ||
+			i > UINT32_MAX - start_block ||
+			start_block + i == UINT32_MAX ||
+			(s->memtable && !poisoned && !async_mt && room == 0))
+		{
+			if (ps_artifact_write(timeline, key, start_block + i, first_pg,
+								  0, 0, out_last_admission_seq,
+								  reason_out) != 0)
+			{
+				if (out_failed_idx)
+					*out_failed_idx = i;
+				return -1;
+			}
+			i++;
+			continue;
+		}
+
+		target_seg = s->cur_seg;
+		target_off = s->cur_off;
+		if (target_seg < 0 || target_off + reclen > segment_size)
+		{
+			target_seg = (target_seg < 0) ? 0 : target_seg + 1;
+			target_off = 0;
+		}
+
+		max_batch = nblocks - i;
+		if (max_batch > PS_WRITEV_BATCH_MAX)
+			max_batch = PS_WRITEV_BATCH_MAX;
+		if (reclen > 0 && (uint64_t) UINT32_MAX / reclen < max_batch)
+			max_batch = (uint32_t) ((uint64_t) UINT32_MAX / reclen);
+		seg_avail = (segment_size - target_off) / reclen;
+		if (seg_avail < max_batch)
+			max_batch = (uint32_t) seg_avail;
+		blk_avail = UINT32_MAX - (start_block + i);
+		if (blk_avail < max_batch)
+			max_batch = blk_avail;
+		if (s->memtable && !poisoned && !async_mt && room < max_batch)
+			max_batch = room;
+
+		/* Phase 1: validate every page in the batch before touching storage
+		 * or any in-memory index.  Strictly increasing blocks preserve
+		 * extends_uncapped against the pre-batch ForkEnt. */
+		for (uint32_t k = 0; k < max_batch; k++)
+		{
+			const unsigned char *pg = pages + (size_t) (i + k) * page_size;
+			uint64_t	ver = page_lsn(pg);
+			uint32_t	blk = start_block + i + k;
+			uint64_t	seq;
+			int			extends_uncapped;
+
+			if (ver == 0 || ver < growth_floor)
+				break;
+			seq = admission_seq_alloc();
+			if (seq == 0)
+			{
+				if (k == 0)
+				{
+					if (reason_out)
+						*reason_out = PS_ARTIFACT_REFUSE_INVALID;
+					if (out_failed_idx)
+						*out_failed_idx = i;
+					return -1;
+				}
+				break;
+			}
+			extends_uncapped = (!fe ||
+				fork_size_asof_hop(fe, ver, seq) < blk + 1);
+			if (extends_uncapped && !fork_meta_mutation_future(ver, seq))
+			{
+				if (k == 0)
+				{
+					if (__atomic_load_n(&prune_diagnostic_windows, __ATOMIC_ACQUIRE) != 0)
+						__atomic_fetch_add(&s->prune_relation_page_admissions, 1, __ATOMIC_ACQ_REL);
+					if (reason_out)
+						*reason_out = PS_ARTIFACT_REFUSE_FORKMETA_CUTOFF;
+					if (out_failed_idx)
+						*out_failed_idx = i;
+					return -1;
+				}
+				break;
+			}
+			batch_lsn[k] = ver;
+			batch_seq[k] = seq;
+			batch_n++;
+		}
+
+		if (batch_n == 0)
+		{
+			if (ps_artifact_write(timeline, key, start_block + i, first_pg,
+								  0, 0, out_last_admission_seq,
+								  reason_out) != 0)
+			{
+				if (out_failed_idx)
+					*out_failed_idx = i;
+				return -1;
+			}
+			i++;
+			continue;
+		}
+
+		buf = shard_write_buf(s, (size_t) batch_n * (size_t) reclen);
+		if (!buf)
+		{
+			if (ps_artifact_write(timeline, key, start_block + i, first_pg,
+								  0, 0, out_last_admission_seq,
+								  reason_out) != 0)
+			{
+				if (out_failed_idx)
+					*out_failed_idx = i;
+				return -1;
+			}
+			i++;
+			continue;
+		}
+
+		for (uint32_t k = 0; k < batch_n; k++)
+		{
+			SegRecHdrAdmission ahdr;
+			unsigned char *dst = buf + (size_t) k * (size_t) reclen;
+			const unsigned char *pg = pages + (size_t) (i + k) * page_size;
+
+			memset(&ahdr, 0, sizeof(ahdr));
+			ahdr.hdr.magic = SEG_ADMISSION_MAGIC;
+			ahdr.hdr.timeline = timeline;
+			ahdr.hdr.key = *key;
+			ahdr.hdr.block = start_block + i + k;
+			ahdr.hdr.lsn = batch_lsn[k];
+			ahdr.hdr.len = page_size;
+			ahdr.admission_seq = batch_seq[k];
+			memcpy(dst, &ahdr, sizeof(ahdr));
+			memcpy(dst + header_size, pg, page_size);
+		}
+
+		/* Phase 2: single contiguous durable seg_write().  If this fails,
+		 * zero index/memtable/fork_meta mutations have taken place; roll back
+		 * or invalidate any persisted tail before exposing the cursor again. */
+		{
+			int			prev_seg = s->cur_seg;
+			uint64_t	prev_off = s->cur_off;
+			uint32_t	write_len = (uint32_t) ((uint64_t) batch_n * reclen);
+
+			s->cur_seg = target_seg;
+			s->cur_off = target_off;
+			if (__atomic_load_n(&prune_diagnostic_windows, __ATOMIC_ACQUIRE) != 0)
+				__atomic_fetch_add(&s->prune_relation_page_admissions, batch_n, __ATOMIC_ACQ_REL);
+			if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
+									  buf, write_len) != 0)
+			{
+				ps_writev_rollback_tail(s, prev_seg, prev_off,
+										target_seg, target_off,
+										buf, write_len);
+				if (reason_out)
+					*reason_out = PS_ARTIFACT_REFUSE_STORE_RECORD;
+				if (out_failed_idx)
+					*out_failed_idx = i;
+				return -1;
+			}
+		}
+
+		/* Phase 3: commit all batch_n pages into indexes, memtable, fork meta. */
+		for (uint32_t k = 0; k < batch_n; k++)
+		{
+			uint32_t	blk = start_block + i + k;
+			uint64_t	data_off = s->cur_off + header_size;
+			const unsigned char *pg = pages + (size_t) (i + k) * page_size;
+
+			page_add_version(timeline, key, blk, batch_lsn[k], batch_seq[k],
+							 s->id, s->cur_seg, data_off);
+			ps_pgcache_invalidate(timeline, key, blk, batch_lsn[k], batch_seq[k]);
+			s->cur_off += reclen;
+
+			if (s->memtable && !poisoned)
+			{
+				if (ps_memtable_put(s->memtable, timeline, key, blk,
+									batch_lsn[k], pg, batch_seq[k],
+									batch_lsn[k], 0, (uint32_t) s->cur_seg,
+									data_off, PS_IMG_REC_SEG_VALID) != 0)
+					s->coverage_broken = 1;
+				if (!async_mt && ps_memtable_full(s->memtable))
+				{
+					ps_lock_map_wr();
+					flush_memtable(s, (uint32_t) s->cur_seg, s->cur_off);
+					ps_unlock_map();
+				}
+			}
+			else if (s->memtable)
+				s->coverage_broken = 1;
+
+			fork_grow_apply(timeline, key, blk + 1, batch_lsn[k], batch_seq[k]);
+		}
+		if (s->memtable && !poisoned)
+		{
+			__atomic_store_n(&s->memtable_pages_approx,
+							 ps_memtable_count(s->memtable), __ATOMIC_RELEASE);
+			if (async_mt)
+				maybe_flush_memtable_locked(s);
+		}
+
+		if (out_last_admission_seq)
+			*out_last_admission_seq = batch_seq[batch_n - 1];
+		i += batch_n;
+	}
 	return 0;
 }
 
@@ -23621,6 +24599,396 @@ read_resolve_internal(uint32_t timeline, const PsKey *key, uint32_t block,
 									w.has_inherited_below))
 			return 0;
 		}
+	}
+	return 0;
+}
+
+typedef struct PsReadScratch
+{
+	unsigned char *buf;
+	size_t		cap;
+} PsReadScratch;
+
+static pthread_key_t ps_read_scratch_key;
+static pthread_once_t ps_read_scratch_once = PTHREAD_ONCE_INIT;
+
+static void
+ps_read_scratch_destroy(void *arg)
+{
+	PsReadScratch *sc = (PsReadScratch *) arg;
+
+	if (sc)
+	{
+		free(sc->buf);
+		free(sc);
+	}
+}
+
+static void
+ps_read_scratch_key_init(void)
+{
+	(void) pthread_key_create(&ps_read_scratch_key, ps_read_scratch_destroy);
+}
+
+static unsigned char *
+ps_thread_read_buf(size_t need)
+{
+	PsReadScratch *sc;
+
+	pthread_once(&ps_read_scratch_once, ps_read_scratch_key_init);
+	sc = (PsReadScratch *) pthread_getspecific(ps_read_scratch_key);
+	if (!sc)
+	{
+		sc = calloc(1, sizeof(*sc));
+		if (!sc)
+			return NULL;
+		if (pthread_setspecific(ps_read_scratch_key, sc) != 0)
+		{
+			free(sc);
+			return NULL;
+		}
+	}
+	if (sc->cap < need)
+	{
+		unsigned char *nb = realloc(sc->buf, need);
+
+		if (!nb)
+			return NULL;
+		sc->buf = nb;
+		sc->cap = need;
+	}
+	return sc->buf;
+}
+
+typedef struct PsSegReadReq
+{
+	uint32_t	idx;
+	uint32_t	tl;
+	uint32_t	blk;
+	uint64_t	lsn;
+	uint64_t	admission_seq;
+	uint32_t	shard;
+	int			seg;
+	uint64_t	off;
+} PsSegReadReq;
+
+#define PS_READV_BATCH_MAX 64u
+#define PS_COALESCED_READ_MAX (280u * 1024u)
+
+static int
+flush_pending_seg_reads(Shard *s, const PsKey *key, PsSegReadReq *pending,
+						uint32_t npending, unsigned char *out,
+						int insert_cache, uint64_t read_seq)
+{
+	uint32_t	run_start = 0;
+
+	/* Insertion sort by (shard, seg, off); O(N) on sequential scans. */
+	for (uint32_t i = 1; i < npending; i++)
+	{
+		PsSegReadReq cur = pending[i];
+		uint32_t	j = i;
+
+		while (j > 0)
+		{
+			const PsSegReadReq *prev = &pending[j - 1];
+
+			if (prev->shard < cur.shard ||
+				(prev->shard == cur.shard &&
+				 (prev->seg < cur.seg ||
+				  (prev->seg == cur.seg && prev->off <= cur.off))))
+				break;
+			pending[j] = pending[j - 1];
+			j--;
+		}
+		pending[j] = cur;
+	}
+
+	while (run_start < npending)
+	{
+		uint32_t	run_end = run_start + 1;
+		uint32_t	shard = pending[run_start].shard;
+		int			seg = pending[run_start].seg;
+		uint64_t	min_off = pending[run_start].off;
+		uint64_t	max_gap = page_size <= PS_COALESCED_READ_MAX ?
+			PS_COALESCED_READ_MAX - page_size : 0;
+
+		while (run_end < npending &&
+			   pending[run_end].shard == shard &&
+			   pending[run_end].seg == seg &&
+			   pending[run_end].off - min_off <= max_gap)
+			run_end++;
+
+		if (run_end - run_start == 1)
+		{
+			const PsSegReadReq *r = &pending[run_start];
+			unsigned char *dst = out + (size_t) r->idx * page_size;
+
+			__atomic_fetch_add(&s->rr_seg, 1, __ATOMIC_RELAXED);
+			if (ps_storage->seg_read(r->shard, r->seg, r->off,
+									 dst, page_size) == 0)
+			{
+				if (read_seq != 0 && r->lsn == 0)
+					return -1;
+				if (insert_cache)
+					ps_pgcache_insert(r->tl, key, r->blk, r->lsn,
+									  r->admission_seq, dst);
+			}
+			else
+				memset(dst, 0, page_size);
+		}
+		else
+		{
+			uint64_t	span = (pending[run_end - 1].off + page_size) - min_off;
+			unsigned char *rbuf = ps_thread_read_buf((size_t) span);
+
+			if (rbuf &&
+				ps_storage->seg_read(shard, seg, min_off,
+									 rbuf, (size_t) span) == 0)
+			{
+				__atomic_fetch_add(&s->rr_seg, run_end - run_start, __ATOMIC_RELAXED);
+				for (uint32_t m = run_start; m < run_end; m++)
+				{
+					const PsSegReadReq *r = &pending[m];
+					unsigned char *dst = out + (size_t) r->idx * page_size;
+
+					if (read_seq != 0 && r->lsn == 0)
+						return -1;
+					memcpy(dst, rbuf + (r->off - min_off), page_size);
+					if (insert_cache)
+						ps_pgcache_insert(r->tl, key, r->blk, r->lsn,
+										  r->admission_seq, dst);
+				}
+			}
+			else
+			{
+				/* Coalesced read failed (e.g. sparse gap or injected fault):
+				 * fall back to individual page reads to preserve per-page
+				 * semantics identically to read_resolve_internal(). */
+				for (uint32_t m = run_start; m < run_end; m++)
+				{
+					const PsSegReadReq *r = &pending[m];
+					unsigned char *dst = out + (size_t) r->idx * page_size;
+
+					__atomic_fetch_add(&s->rr_seg, 1, __ATOMIC_RELAXED);
+					if (ps_storage->seg_read(r->shard, r->seg, r->off,
+											 dst, page_size) == 0)
+					{
+						if (read_seq != 0 && r->lsn == 0)
+							return -1;
+						if (insert_cache)
+							ps_pgcache_insert(r->tl, key, r->blk, r->lsn,
+											  r->admission_seq, dst);
+					}
+					else
+						memset(dst, 0, page_size);
+				}
+			}
+		}
+		run_start = run_end;
+	}
+	return 0;
+}
+
+int
+read_resolve_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
+				   uint32_t nblocks, uint64_t read_lsn, uint64_t read_seq,
+				   unsigned char *out)
+{
+	Shard	   *s;
+	TlWalk		walk[MAX_TIMELINES];
+	int			level_frontier_ok[MAX_TIMELINES];
+	ForkEnt    *level_fe[MAX_TIMELINES];
+	int			level_fork_state[MAX_TIMELINES];
+	uint32_t	level_fork_nb[MAX_TIMELINES];
+	uint32_t	levels = 0;
+	TlWalk		w;
+	PsSegReadReq pending[PS_READV_BATCH_MAX];
+	uint32_t	npending = 0;
+	int			insert_cache = (nblocks < 8) ? 1 : 0;
+
+	if (!core_process_valid() || key->klass != PS_KLASS_RELATION)
+		return -1;
+	s = shard_for(key);
+	w = tl_walk_first_cap(timeline, viewcap_from_request(read_lsn, read_seq));
+
+	/* Validate frontier + capture timeline ancestry once for the entire batch.
+	 * Fast path: root timeline 0 at current horizon (UINT64_MAX, seq 0) never
+	 * has a parent, skips frontier checks, and has legacy cap (always valid),
+	 * avoiding map_rd contention with background manifest commits. */
+	if (timeline == 0 && read_lsn == UINT64_MAX && read_seq == 0)
+	{
+		level_frontier_ok[0] = 1;
+		walk[levels++] = w;
+	}
+	else
+	{
+		ps_lock_map_rd();
+		if (read_lsn != UINT64_MAX &&
+			!page_frontier_allows(timeline, timeline, read_lsn, read_seq))
+		{
+			ps_unlock_map();
+			return -2;
+		}
+		do
+		{
+			uint64_t	seq_cap = w.cap.strict_seq == PS_SEQ_UNBOUNDED ?
+				0 : w.cap.strict_seq;
+
+			if (!page_view_registered(w.tl, &w.cap))
+			{
+				ps_unlock_map();
+				return -2;
+			}
+			level_frontier_ok[levels] = (read_lsn == UINT64_MAX) ? 1 :
+				page_frontier_allows(w.tl, timeline, w.lsn, seq_cap);
+			walk[levels++] = w;
+		}
+		while (levels < MAX_TIMELINES && tl_walk_next(&w));
+		ps_unlock_map();
+	}
+
+	/* Resolve per-level ForkEnt + fork_asof_hop once per batch (independent of block). */
+	for (uint32_t level = 0; level < levels; level++)
+	{
+		uint32_t	nb = 0;
+
+		level_fe[level] = fork_find(walk[level].tl, key);
+		level_fork_state[level] = level_fe[level] ?
+			fork_asof_hop(level_fe[level], &walk[level].cap,
+						  walk[level].inherited_below,
+						  walk[level].has_inherited_below, &nb) :
+			FORK_HOP_NONE;
+		level_fork_nb[level] = nb;
+	}
+
+	for (uint32_t i = 0; i < nblocks; i++)
+	{
+		uint32_t	blk = start_block + i;
+		unsigned char *dst = out + (size_t) i * page_size;
+		int			resolved_block = 0;
+
+		for (uint32_t level = 0; level < levels; level++)
+		{
+			const TlWalk *wl = &walk[level];
+			uint32_t	tl = wl->tl;
+			ForkEnt    *fe = level_fe[level];
+			PageEnt    *e;
+			PageVer    *pv;
+
+			if (!level_frontier_ok[level])
+				return -2;
+
+			e = page_find(tl, key, blk);
+			pv = e ? page_select_internal(e, &wl->cap, wl->inherited_below,
+										  wl->has_inherited_below, 0) : NULL;
+			if (pv)
+			{
+				uint64_t	l,
+							a;
+				int			poisoned;
+
+				if (fork_page_invalidated(fe, blk, pv, &wl->cap,
+										  wl->inherited_below,
+										  wl->has_inherited_below))
+				{
+					memset(dst, 0, page_size);
+					resolved_block = 1;
+					break;
+				}
+				if (tl != timeline && pv->lsn == 0)
+					return -1;
+
+				poisoned = ps_manifest_poisoned();
+				if (!poisoned && ps_pgcache_lookup(tl, key, blk, pv->lsn,
+												   pv->admission_seq, dst))
+				{
+					if (read_seq != 0 && pv->lsn == 0)
+						return -1;
+					resolved_block = 1;
+					break;
+				}
+				if (s->memtable && !poisoned &&
+					ps_memtable_lookup(s->memtable, tl, key, blk, pv->lsn,
+									   pv->admission_seq, &l, &a, dst) &&
+					l == pv->lsn && a == pv->admission_seq)
+				{
+					__atomic_fetch_add(&s->rr_mem, 1, __ATOMIC_RELAXED);
+					if (read_seq != 0 && pv->lsn == 0)
+						return -1;
+					if (insert_cache)
+						ps_pgcache_insert(tl, key, blk, pv->lsn,
+										  pv->admission_seq, dst);
+					resolved_block = 1;
+					break;
+				}
+				if (pv->seg < 0)
+				{
+					int		layer_result = layer_map_lookup(tl, key, blk,
+											pv->lsn, pv->admission_seq,
+											pv->lsn, &l, &a, dst);
+
+					if (layer_result <= 0 || l != pv->lsn ||
+						a != pv->admission_seq)
+						return -1;
+					__atomic_fetch_add(&s->rr_layer, 1, __ATOMIC_RELAXED);
+					if (read_seq != 0 && pv->lsn == 0)
+						return -1;
+					if (insert_cache)
+						ps_pgcache_insert(tl, key, blk, pv->lsn,
+										  pv->admission_seq, dst);
+					resolved_block = 1;
+					break;
+				}
+
+				/* Queue segment-backed page for coalesced seg_read(). */
+				pending[npending].idx = i;
+				pending[npending].tl = tl;
+				pending[npending].blk = blk;
+				pending[npending].lsn = pv->lsn;
+				pending[npending].admission_seq = pv->admission_seq;
+				pending[npending].shard = pv->shard;
+				pending[npending].seg = pv->seg;
+				pending[npending].off = pv->off;
+				npending++;
+				if (npending == PS_READV_BATCH_MAX)
+				{
+					if (flush_pending_seg_reads(s, key, pending, npending,
+												out, insert_cache,
+												read_seq) < 0)
+						return -1;
+					npending = 0;
+				}
+				resolved_block = 1;
+				break;
+			}
+
+			if (level_fork_state[level] == FORK_HOP_DEAD ||
+				(level_fork_state[level] == FORK_HOP_DEF &&
+				 blk >= level_fork_nb[level]))
+			{
+				memset(dst, 0, page_size);
+				resolved_block = 1;
+				break;
+			}
+			if (level_fork_state[level] == FORK_HOP_DEF &&
+				fork_inheritance_fenced(fe, blk, &wl->cap, wl->inherited_below,
+										wl->has_inherited_below))
+			{
+				memset(dst, 0, page_size);
+				resolved_block = 1;
+				break;
+			}
+		}
+
+		if (!resolved_block)
+			memset(dst, 0, page_size);
+	}
+
+	if (npending > 0)
+	{
+		if (flush_pending_seg_reads(s, key, pending, npending, out,
+									insert_cache, read_seq) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -30759,6 +32127,9 @@ ps_core_close_impl(void)
 	struct timespec deadline;
 	int		join_rc;
 
+	/* Finish any in-flight async memtable flush before shutting down core. */
+	ps_flusher_stop_and_join();
+
 	__atomic_store_n(&core_opened, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&segment_gc_compaction_turns, 0, __ATOMIC_RELEASE);
 
@@ -30850,6 +32221,16 @@ ps_core_close_impl(void)
 			ps_memtable_destroy(s->memtable);
 			s->memtable = NULL;
 		}
+		s->seg_write_poisoned = 0;
+		if (s->spare_memtable)
+		{
+			ps_memtable_destroy(s->spare_memtable);
+			s->spare_memtable = NULL;
+		}
+		s->imm_memtable = NULL;
+		__atomic_store_n(&s->imm_active, 0, __ATOMIC_RELEASE);
+		s->imm_drain_waiters = 0;
+		__atomic_store_n(&s->memtable_pages_approx, 0, __ATOMIC_RELEASE);
 	}
 
 	ps_pgcache_free();
@@ -32269,6 +33650,8 @@ ps_core_maintenance_impl(void)
 	/* Establish the durable layer tombstone before any owner-scoped WAL
 	 * cleanup.  Keeping this first preserves the existing restart discovery
 	 * boundary while the two cleanup classes remain independent. */
+	if (timeline_delete_active())
+		ps_flusher_drain_all();
 	if (timeline_delete_mark_one())
 		return 1;
 	if (timeline_delete_wal_cleanup_one())
@@ -32470,7 +33853,13 @@ ps_core_maintenance_impl(void)
 		 * poisoned.  Drop the request; nothing to retry until reopen. */
 		if (ps_manifest_poisoned())
 			continue;
-		ps_lock_shard_wr(sh);
+		if (!ps_flusher_drain_and_lock_shard(sh))
+			continue;
+		if (ps_manifest_poisoned())
+		{
+			ps_unlock_shard(sh);
+			continue;
+		}
 		ps_lock_map_wr();
 		if (g_shards[sh].memtable != NULL &&
 			ps_memtable_count(g_shards[sh].memtable) > 0)
@@ -32836,7 +34225,10 @@ ps_core_open(const char *store_dir)
 		/* Provider opens own the store lease.  Unwind all lifecycle refs on every
 		 * startup failure, including failures after manifest replay begins. */
 		save_errno = errno;
-		__atomic_store_n(&core_opened, 0, __ATOMIC_RELEASE);
+		/* Finish any in-flight async memtable flush before shutting down core. */
+	ps_flusher_stop_and_join();
+
+	__atomic_store_n(&core_opened, 0, __ATOMIC_RELEASE);
 		/* ps_core_open_impl() allocates each shard's memtable, and
 		 * unconditionally the page cache, well before several later
 		 * validation/replay steps that can still fail -- a failure past that
@@ -32899,6 +34291,9 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 		errno = EINVAL;
 		return OPEN_STEP("forkmeta reclaim requires the posix backend");
 	}
+
+	/* Finish any in-flight async memtable flush before shutting down core. */
+	ps_flusher_stop_and_join();
 
 	__atomic_store_n(&core_opened, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&walidx_observation_next_ns, 0, __ATOMIC_RELEASE);
@@ -33153,6 +34548,11 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 	 * block on an unavailable remote object that is already excluded from reads. */
 
 	/* initialize per-shard state, locks and layer-id cursors */
+	{
+		const char *crash_env = getenv("PAGESTORE_TEST_CRASH_AFTER_SEG_WRITES");
+
+		seg_write_coalesce_disabled = (crash_env != NULL && atoi(crash_env) > 0);
+	}
 	for (uint32_t i = 0; i < ns; i++)
 	{
 		PsFlushWatermark watermark;
@@ -33173,6 +34573,14 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 			   sizeof(g_shards[i].prune_isolated_search_next));
 		g_shards[i].cur_seg = -1;
 		g_shards[i].cur_off = 0;
+		g_shards[i].imm_memtable = NULL;
+		g_shards[i].spare_memtable = NULL;
+		g_shards[i].imm_seg_id = 0;
+		g_shards[i].imm_seg_off = 0;
+		g_shards[i].imm_coverage_ok = 0;
+		__atomic_store_n(&g_shards[i].imm_active, 0, __ATOMIC_RELEASE);
+		g_shards[i].imm_drain_waiters = 0;
+		__atomic_store_n(&g_shards[i].memtable_pages_approx, 0, __ATOMIC_RELEASE);
 		g_shards[i].gc_next_seg = 0;
 		g_shards[i].gc_debt_segments = 0;
 		g_shards[i].gc_pending_remove_seg = 0;
@@ -33180,6 +34588,7 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 		g_shards[i].gc_storage_error = 0;
 		g_shards[i].gc_debt_unavailable =
 			page_reclaim_high_water_bytes == 0;
+		g_shards[i].seg_write_poisoned = 0;
 		g_shards[i].coverage_broken = 0;
 		g_shards[i].flush_watermark_valid = 0;
 		if (use_layers && ps_manifest_get_flush_watermark(i, &watermark))
@@ -33509,6 +34918,7 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 		timeline_activate_index_bases() != 0)
 		return OPEN_STEP("activate finite view caps");
 	__atomic_store_n(&core_opened, 1, __ATOMIC_RELEASE);
+	ps_flusher_start();
 
 	return 0;
 }
@@ -33559,3 +34969,199 @@ ps_core_format_identities(const PsFormatIdentity **out)
 	*out = identities;
 	return sizeof(identities) / sizeof(identities[0]);
 }
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+void
+ps_test_flusher_set_hooks(PsAsyncFlusherHook before_phase_a,
+						  void *before_phase_a_arg,
+						  PsAsyncFlusherHook before_phase_b2,
+						  void *before_phase_b2_arg,
+						  PsAsyncFlusherHook drain_before_shard_lock,
+						  void *drain_before_shard_lock_arg)
+{
+	pthread_mutex_lock(&flusher_lock);
+	flusher_before_phase_a_hook = before_phase_a;
+	flusher_before_phase_a_arg = before_phase_a_arg;
+	flusher_before_phase_b2_hook = before_phase_b2;
+	flusher_before_phase_b2_arg = before_phase_b2_arg;
+	flusher_drain_before_shard_lock_hook = drain_before_shard_lock;
+	flusher_drain_before_shard_lock_arg = drain_before_shard_lock_arg;
+	pthread_mutex_unlock(&flusher_lock);
+}
+
+void
+ps_test_flusher_drain_shard(uint32_t shard)
+{
+	ps_flusher_drain_shard(shard);
+}
+
+void
+ps_test_flusher_drain_all(void)
+{
+	ps_flusher_drain_all();
+}
+
+int
+ps_test_flusher_drain_and_lock_shard(uint32_t shard)
+{
+	return ps_flusher_drain_and_lock_shard(shard);
+}
+
+void
+ps_test_request_page_flush(uint32_t shard)
+{
+	if (shard < PS_MAX_CHANNELS)
+		__atomic_store_n(&page_flush_requested[shard], 1, __ATOMIC_RELEASE);
+}
+
+int
+ps_test_shard_imm_active(uint32_t shard)
+{
+	if (shard >= core_shards())
+		return 0;
+	return __atomic_load_n(&g_shards[shard].imm_active, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+ps_test_shard_imm_drain_waiters(uint32_t shard)
+{
+	uint32_t	n = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	pthread_mutex_lock(&flusher_lock);
+	n = g_shards[shard].imm_drain_waiters;
+	pthread_mutex_unlock(&flusher_lock);
+	return n;
+}
+
+int
+ps_test_flusher_drain_waiters(void)
+{
+	int			n;
+
+	pthread_mutex_lock(&flusher_lock);
+	n = flusher_drain_waiters;
+	pthread_mutex_unlock(&flusher_lock);
+	return n;
+}
+
+uint32_t
+ps_test_shard_memtable_count(uint32_t shard)
+{
+	uint32_t	n = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_shard_rd(shard);
+	if (g_shards[shard].memtable != NULL)
+		n = ps_memtable_count(g_shards[shard].memtable);
+	ps_unlock_shard(shard);
+	return n;
+}
+
+uint32_t
+ps_test_shard_memtable_threshold(uint32_t shard)
+{
+	uint32_t	t = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_shard_rd(shard);
+	if (g_shards[shard].memtable != NULL)
+		t = ps_memtable_threshold(g_shards[shard].memtable);
+	ps_unlock_shard(shard);
+	return t;
+}
+
+int
+ps_test_shard_has_spare_memtable(uint32_t shard)
+{
+	int			has = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	pthread_mutex_lock(&flusher_lock);
+	has = g_shards[shard].spare_memtable != NULL;
+	pthread_mutex_unlock(&flusher_lock);
+	return has;
+}
+
+uint32_t
+ps_test_shard_spare_memtable_threshold(uint32_t shard)
+{
+	uint32_t	t = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	pthread_mutex_lock(&flusher_lock);
+	if (g_shards[shard].spare_memtable != NULL)
+		t = ps_memtable_threshold(g_shards[shard].spare_memtable);
+	pthread_mutex_unlock(&flusher_lock);
+	return t;
+}
+
+int
+ps_test_shard_flush_watermark(uint32_t shard, uint32_t *seg_id, uint64_t *seg_off)
+{
+	int			valid = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_shard_rd(shard);
+	ps_lock_map_rd();
+	valid = g_shards[shard].flush_watermark_valid;
+	if (valid)
+	{
+		if (seg_id)
+			*seg_id = g_shards[shard].flush_watermark.seg_id;
+		if (seg_off)
+			*seg_off = g_shards[shard].flush_watermark.seg_off;
+	}
+	ps_unlock_map();
+	ps_unlock_shard(shard);
+	return valid;
+}
+
+uint32_t
+ps_test_shard_layer_count(uint32_t shard)
+{
+	uint32_t	c = 0;
+
+	if (shard >= core_shards())
+		return 0;
+	ps_lock_map_rd();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		const PsLayerDesc *d = &ps_layer_map.layers[i];
+
+		if (d->kind == PS_LAYER_IMAGE && !d->deleting &&
+			layer_shard_from_id(d->layer_id) == shard)
+			c++;
+	}
+	ps_unlock_map();
+	return c;
+}
+
+uint32_t
+ps_test_lifecycle_active_readers(void)
+{
+	uint32_t	n;
+
+	pthread_mutex_lock(&lifecycle_turnstile);
+	n = lifecycle_active_readers;
+	pthread_mutex_unlock(&lifecycle_turnstile);
+	return n;
+}
+
+uint32_t
+ps_test_lifecycle_waiting_writers(void)
+{
+	uint32_t	n;
+
+	pthread_mutex_lock(&lifecycle_turnstile);
+	n = lifecycle_waiting_writers;
+	pthread_mutex_unlock(&lifecycle_turnstile);
+	return n;
+}
+#endif

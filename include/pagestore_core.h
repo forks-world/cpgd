@@ -45,6 +45,7 @@ extern int	compact_layers;		/* compact a timeline past this many image layers */
 extern int	segment_gc_enabled;	/* reclaim layer-covered POSIX segments */
 extern int	cache_pages;		/* materialized-page cache size (pages; 0=off) */
 extern int	use_layers;			/* rebuild read state from layers (vs segments) */
+extern int	async_memtable_flush; /* flush full memtables on a background thread */
 extern uint64_t page_reclaim_high_water_bytes;
 extern uint64_t page_reclaim_catchup_bytes;
 extern uint64_t wal_reclaim_high_water_bytes;
@@ -73,6 +74,13 @@ extern int ps_artifact_begin(uint32_t tl, const PsKey *key, uint64_t lsn,
 extern int ps_artifact_write(uint32_t tl, const PsKey *key, uint32_t block,
 	const unsigned char *page, uint64_t lsn, uint64_t token, uint64_t *seq,
 	PsArtifactRefuseReason *reason);
+/* Coalesced batch write for ordinary relation WRITEV: packs eligible WAL-versioned
+ * pages into a single contiguous seg_write() per chunk (no in-memory mutations if
+ * seg_write fails) and falls back to ps_artifact_write() for non-batchable pages. */
+extern int ps_writev_batch(uint32_t timeline, const PsKey *key,
+	uint32_t start_block, const unsigned char *pages, uint32_t nblocks,
+	uint64_t *out_last_admission_seq, uint32_t *out_failed_idx,
+	PsArtifactRefuseReason *reason_out);
 /* Variant for a write that is a real-time local operation even though the page
  * it carries has an older pd_lsn (a materializer flushing replayed pages):
  * growth is ordered at floor_lsn instead of being refused by the forkmeta
@@ -482,6 +490,15 @@ extern int	read_resolve_version(uint32_t timeline, const PsKey *key,
 extern int	read_resolve(uint32_t timeline, const PsKey *key, uint32_t block,
 						 uint64_t read_lsn, uint64_t read_seq,
 						 unsigned char *out, uint64_t *out_ver);
+/* Coalesced batch read for ordinary relation READV: resolves ancestry/fork
+ * metadata once per batch, coalesces contiguous same-(shard, seg) segment reads
+ * into single seg_read() calls, and skips pgcache insertion on bulk scans
+ * (nblocks >= 8).  Returns 0 on success (unwritten pages zero-filled) or < 0 on
+ * error (-1 / -2). */
+extern int	read_resolve_batch(uint32_t timeline, const PsKey *key,
+							   uint32_t start_block, uint32_t nblocks,
+							   uint64_t read_lsn, uint64_t read_seq,
+							   unsigned char *out);
 /* Startup redo reads a finite branch's inherited base at its fork snapshot. */
 extern int read_resolve_branch_redo(uint32_t timeline, const PsKey *key,
 								   uint32_t block, uint64_t read_lsn,
@@ -514,6 +531,9 @@ extern int	fork_grow(uint32_t timeline, const PsKey *key, uint32_t to_nblocks,
 extern void ps_lock_shard_rd(uint32_t shard);
 extern void ps_lock_shard_wr(uint32_t shard);
 extern void ps_unlock_shard(uint32_t shard);
+/* Called outside shard locks before writes when async_memtable_flush is on:
+ * bounds per-shard active memtable memory if background flushing falls behind. */
+extern void ps_shard_wait_memtable_budget(uint32_t shard);
 extern void ps_lock_map_rd(void);
 extern void ps_lock_map_wr(void);
 extern void ps_unlock_map(void);
@@ -538,6 +558,33 @@ extern int ps_test_walidx_snapshot_horizon_header(uint32_t version, uint64_t seq
 
 extern uint64_t ps_test_gc_index_reads(void);
 extern uint64_t ps_test_gc_index_skips(void);
+
+#ifdef PAGESTORE_ASYNC_FLUSHER_TEST
+typedef void (*PsAsyncFlusherHook) (uint32_t shard, void *arg);
+
+extern void ps_test_flusher_set_hooks(PsAsyncFlusherHook before_phase_a,
+									  void *before_phase_a_arg,
+									  PsAsyncFlusherHook before_phase_b2,
+									  void *before_phase_b2_arg,
+									  PsAsyncFlusherHook drain_before_shard_lock,
+									  void *drain_before_shard_lock_arg);
+extern void ps_test_flusher_drain_shard(uint32_t shard);
+extern void ps_test_flusher_drain_all(void);
+extern int	ps_test_flusher_drain_and_lock_shard(uint32_t shard);
+extern void ps_test_request_page_flush(uint32_t shard);
+extern int	ps_test_shard_imm_active(uint32_t shard);
+extern uint32_t ps_test_shard_imm_drain_waiters(uint32_t shard);
+extern int	ps_test_flusher_drain_waiters(void);
+extern uint32_t ps_test_shard_memtable_count(uint32_t shard);
+extern uint32_t ps_test_shard_memtable_threshold(uint32_t shard);
+extern int	ps_test_shard_has_spare_memtable(uint32_t shard);
+extern uint32_t ps_test_shard_spare_memtable_threshold(uint32_t shard);
+extern int	ps_test_shard_flush_watermark(uint32_t shard, uint32_t *seg_id,
+										  uint64_t *seg_off);
+extern uint32_t ps_test_shard_layer_count(uint32_t shard);
+extern uint32_t ps_test_lifecycle_active_readers(void);
+extern uint32_t ps_test_lifecycle_waiting_writers(void);
+#endif
 extern int ps_test_gc_verified_local(uint32_t shard, uint32_t victim,
 									 void (*interpose)(void *), void *arg);
 extern void ps_test_set_gc_batch_hook(void (*hook)(void *), void *arg);
