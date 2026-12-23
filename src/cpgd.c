@@ -2197,7 +2197,9 @@ main(int argc, char **argv)
 
 		pthread_attr_init(&attr);
 		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-		(void) pthread_attr_setstacksize(&attr, 256 * 1024);
+		/* Connection workers invoke pagestore_core and archive-progress helpers
+		 * that place PS_IO_UNIT (256 KiB) scratch buffers on the stack. */
+		(void) pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
 		if (pthread_create(&tid, &attr, connection_worker, node) != 0)
 		{
 			pthread_mutex_lock(&conns_mutex);
