@@ -4801,7 +4801,11 @@ change_gc_layer(void *arg)
 		if (pread(fd, &byte, 1, 0) == 1)
 		{
 			byte ^= 0xff;
-			(void) pwrite(fd, &byte, 1, 0);
+			if (pwrite(fd, &byte, 1, 0) != 1)
+			{
+				close(fd);
+				return;
+			}
 		}
 		close(fd);
 	}
@@ -5020,7 +5024,11 @@ gc_bounds_corrupt_index(const char *path)
 			pread(fd, &byte, 1, foot.index_off) == 1)
 		{
 			byte ^= 0xff;
-			(void) pwrite(fd, &byte, 1, foot.index_off);
+			if (pwrite(fd, &byte, 1, foot.index_off) != 1)
+			{
+				close(fd);
+				return;
+			}
 		}
 		close(fd);
 	}
