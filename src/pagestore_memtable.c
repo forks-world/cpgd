@@ -114,6 +114,14 @@ ps_memtable_count(const PsMemtable *mt)
 	return mt->n;
 }
 
+uint32_t
+ps_memtable_room(const PsMemtable *mt)
+{
+	if (!mt || mt->n >= mt->threshold)
+		return 0;
+	return mt->threshold - mt->n;
+}
+
 int
 ps_memtable_full(const PsMemtable *mt)
 {
