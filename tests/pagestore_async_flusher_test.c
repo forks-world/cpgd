@@ -1092,6 +1092,118 @@ test_memtable_discard_slab_reclamation(void)
 	ps_test_remove_tree(dir);
 }
 
+typedef struct RoundRobinRecorder
+{
+	Gate		gate;
+	uint32_t	order[16];
+	uint32_t	count;
+} RoundRobinRecorder;
+
+static void
+rr_phase_a_hook(uint32_t shard, void *arg)
+{
+	RoundRobinRecorder *rec = (RoundRobinRecorder *) arg;
+
+	pthread_mutex_lock(&rec->gate.mu);
+	if (rec->count < 16u)
+		rec->order[rec->count++] = shard;
+	pthread_mutex_unlock(&rec->gate.mu);
+	gate_hit(shard, &rec->gate);
+}
+
+/*
+ * Test 6 (P2 PRRT_kwDOWe6wTs7IS5qw): Round-robin shard selection prevents
+ * sustained writes / chain-swaps on shard 0 from starving shard 1.
+ */
+static void
+test_flusher_round_robin_fairness(void)
+{
+	char		dir[PS_TEST_TEMP_PATH_MAX] = "pagestore-async-rr-XXXXXX";
+	PsKey		k0,
+				k1;
+	RoundRobinRecorder rec;
+	Gate		phase_b2_gate;
+	int			all_ok = 1;
+
+	alarm(30);
+	memset(&rec, 0, sizeof(rec));
+	gate_init(&rec.gate);
+	gate_init(&phase_b2_gate);
+	check(ps_test_mkdtemp(dir, sizeof(dir)) != NULL, "T6 mkdtemp");
+	open_async_store(dir, 2, 64);
+	k0 = find_key_for_shard(0, 600);
+	k1 = find_key_for_shard(1, 700);
+
+	/* Pause shard 0 right before Phase B2 while recording every Phase A shard. */
+	gate_arm(&phase_b2_gate, 0, 0);
+	ps_test_flusher_set_hooks(rr_phase_a_hook, &rec,
+							  gate_hit, &phase_b2_gate,
+							  NULL, NULL);
+
+	/* Trigger shard 0 flush #1 and wait until it reaches pre-Phase-B2. */
+	check(write_pages_batch(&k0, 0, 64, 30000u, 0x60) == 0,
+		  "T6 freeze shard 0 batch #1 (64 pages)");
+	gate_wait_entered(&phase_b2_gate);
+
+	/* Queue shard 1 (imm_active=1) AND refill shard 0 to full so shard 0
+	 * chain-swaps in Phase B2 (keeping shard 0 imm_active=1 too). */
+	check(write_pages_batch(&k1, 0, 64, 40000u, 0x61) == 0,
+		  "T6 queue shard 1 (64 pages)");
+	check(write_pages_batch(&k0, 64, 64, 31000u, 0x62) == 0,
+		  "T6 refill shard 0 batch #2 so Phase B2 chain-swaps");
+	check(ps_test_shard_imm_active(0) == 1 && ps_test_shard_imm_active(1) == 1,
+		  "T6 both shard 0 and shard 1 queued before Phase B2 release");
+
+	/* Arm Phase A gate for any shard to deterministically inspect flush #2. */
+	gate_arm(&rec.gate, 1, 0);
+	gate_release(&phase_b2_gate);
+	gate_wait_entered(&rec.gate);
+
+	/* Flush #2 MUST service shard 1 (not starve it behind shard 0's chain-swap),
+	 * while shard 0's chain-swapped imm_memtable is still queued. */
+	pthread_mutex_lock(&rec.gate.mu);
+	check(rec.count == 2 && rec.order[0] == 0 && rec.order[1] == 1,
+		  "T6 round-robin serviced shard 1 on flush #2 despite shard 0 chain-swap");
+	pthread_mutex_unlock(&rec.gate.mu);
+	check(ps_test_shard_imm_active(0) == 1 && ps_test_shard_imm_active(1) == 1,
+		  "T6 shard 0 chain-swap remained queued while shard 1 ran");
+
+	/* Release and drain: flush #3 must service shard 0's chain-swapped batch. */
+	gate_release(&rec.gate);
+	ps_test_flusher_drain_all();
+	pthread_mutex_lock(&rec.gate.mu);
+	check(rec.count == 3 &&
+		  rec.order[0] == 0 && rec.order[1] == 1 && rec.order[2] == 0,
+		  "T6 exact flush order [0, 1, 0]");
+	pthread_mutex_unlock(&rec.gate.mu);
+	check(ps_test_shard_layer_count(0) == 2 && ps_test_shard_layer_count(1) == 1,
+		  "T6 final layer counts shard 0 = 2, shard 1 = 1");
+	check(ps_test_lifecycle_active_readers() == 0,
+		  "T6 lifecycle_active_readers == 0 after drain");
+
+	ps_test_flusher_set_hooks(NULL, NULL, NULL, NULL, NULL, NULL);
+
+	/* Verify all 128 shard-0 + 64 shard-1 pages survive reopen. */
+	ps_core_close();
+	open_async_store(dir, 2, 64);
+	for (uint32_t b = 0; b < 64; b++)
+		if (!verify_page(&k0, b, 30000u + b + 1, 0x60))
+			all_ok = 0;
+	for (uint32_t b = 64; b < 128; b++)
+		if (!verify_page(&k0, b, 31000u + (b - 64) + 1, 0x62))
+			all_ok = 0;
+	for (uint32_t b = 0; b < 64; b++)
+		if (!verify_page(&k1, b, 40000u + b + 1, 0x61))
+			all_ok = 0;
+	check(all_ok, "T6 all 128 shard-0 + 64 shard-1 pages verified after reopen");
+
+	ps_core_close();
+	gate_destroy(&phase_b2_gate);
+	gate_destroy(&rec.gate);
+	ps_test_remove_tree(dir);
+	alarm(0);
+}
+
 int
 main(void)
 {
@@ -1100,6 +1212,7 @@ main(void)
 	test_p1_deadlock_avoidance();
 	test_p2_multishard_chainswap_reservation_accounting();
 	test_memtable_discard_slab_reclamation();
+	test_flusher_round_robin_fairness();
 
 	printf("pagestore_async_flusher_test: %d checks, %d failures\n",
 		   checks, failures);

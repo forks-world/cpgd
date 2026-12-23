@@ -3170,6 +3170,7 @@ static void *
 memtable_flusher_worker(void *arg)
 {
 	uint32_t	ns = core_shards();
+	uint32_t	next_shard = 0;
 
 	(void) arg;
 	for (;;)
@@ -3195,8 +3196,10 @@ memtable_flusher_worker(void *arg)
 		pthread_mutex_lock(&flusher_lock);
 		for (;;)
 		{
-			for (uint32_t sh = 0; sh < ns; sh++)
+			for (uint32_t off = 0; off < ns; off++)
 			{
+				uint32_t	sh = (next_shard + off) % ns;
+
 				if (g_shards[sh].imm_active)
 				{
 					target = &g_shards[sh];
@@ -3204,6 +3207,7 @@ memtable_flusher_worker(void *arg)
 					seg_id = target->imm_seg_id;
 					seg_off = target->imm_seg_off;
 					cov_ok = target->imm_coverage_ok;
+					next_shard = (sh + 1u) % ns;
 					break;
 				}
 			}
