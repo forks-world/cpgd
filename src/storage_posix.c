@@ -703,6 +703,102 @@ posix_seg_size(uint32_t shard, int seg)
 	return (int64_t) st.st_size;
 }
 
+static int
+posix_seg_truncate(uint32_t shard, int seg, uint64_t len)
+{
+	PosixSegFd *entry;
+	struct stat st;
+	int			saved_errno;
+	int			tracked;
+
+	if (posix_require_owner() != 0)
+		return -1;
+	if (seg < 0 || (off_t) len < 0 || (uint64_t) (off_t) len != len)
+	{
+		errno = EINVAL;
+		return -1;
+	}
+	tracked = segment_change_begin(shard, seg);
+	entry = seg_fd_get(shard, seg, 0);
+	if (entry == NULL)
+	{
+		saved_errno = errno;
+		segment_change_end(shard, seg, tracked);
+		errno = saved_errno;
+		return -1;
+	}
+	if (fstat(entry->fd, &st) != 0)
+	{
+		saved_errno = errno;
+		seg_fd_put(entry, 0);
+		segment_change_end(shard, seg, tracked);
+		errno = saved_errno;
+		return -1;
+	}
+	if (st.st_size < 0 || len > (uint64_t) st.st_size)
+	{
+		seg_fd_put(entry, 0);
+		segment_change_end(shard, seg, tracked);
+		errno = EINVAL;
+		return -1;
+	}
+	while (ftruncate(entry->fd, (off_t) len) != 0)
+	{
+		if (errno == EINTR)
+			continue;
+		saved_errno = errno;
+		seg_fd_put(entry, 1);
+		segment_change_end(shard, seg, tracked);
+		errno = saved_errno;
+		return -1;
+	}
+	while (fsync(entry->fd) != 0)
+	{
+		if (errno == EINTR)
+			continue;
+		saved_errno = errno;
+		seg_fd_put(entry, 1);
+		segment_change_end(shard, seg, tracked);
+		errno = saved_errno;
+		return -1;
+	}
+	if (len == 0)
+	{
+		int			dfd = open(posix_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+		if (dfd < 0)
+		{
+			saved_errno = errno;
+			seg_fd_put(entry, 1);
+			segment_change_end(shard, seg, tracked);
+			errno = saved_errno;
+			return -1;
+		}
+		while (fsync(dfd) != 0)
+		{
+			if (errno == EINTR)
+				continue;
+			saved_errno = errno;
+			close(dfd);
+			seg_fd_put(entry, 1);
+			segment_change_end(shard, seg, tracked);
+			errno = saved_errno;
+			return -1;
+		}
+		if (close(dfd) != 0)
+		{
+			saved_errno = errno;
+			seg_fd_put(entry, 1);
+			segment_change_end(shard, seg, tracked);
+			errno = saved_errno;
+			return -1;
+		}
+	}
+	seg_fd_put(entry, 0);
+	segment_change_end(shard, seg, tracked);
+	return 0;
+}
+
 static void
 posix_wal_rollback(const char *path, int fd, off_t oldsz, int created)
 {
@@ -2909,6 +3005,7 @@ const PsStorage PsStoragePosix = {
 	.seg_read = posix_seg_read,
 	.concurrent_seg_read = 1,
 	.seg_size = posix_seg_size,
+	.seg_truncate = posix_seg_truncate,
 	.seg_change_token = posix_seg_change_token,
 	.seg_remove = posix_seg_remove,
 	.wal_append = posix_wal_append,

@@ -2305,6 +2305,7 @@ typedef struct Shard
 	int			gc_pending_remove;
 	int			gc_storage_error;	/* sticky fail-closed storage observation */
 	int			gc_debt_unavailable;	/* coverage was intentionally not tracked */
+	int			seg_write_poisoned;	/* sticky fail-closed on unrecoverable batch rollback */
 	int			flush_watermark_valid;
 	int			note_flush_pending;	/* a checkpoint note awaits durability */
 	int			coverage_broken;	/* a record was not staged; do not advance */
@@ -3046,6 +3047,19 @@ flush_memtable(Shard *s, uint32_t seg_id, uint64_t seg_off)
 	}
 	if (s->coverage_broken)
 		return 0;
+	/*
+	 * A retired segment uses cur_off == segment_size as an in-memory sentinel
+	 * even though the physical file may be shorter than segment_size.  Advance
+	 * the durable watermark to (seg_id + 1, 0) so recover() does not reject a
+	 * shorter retired file on reopen (seg_bytes < off) and GC sees the retired
+	 * segment as covered.
+	 */
+	if (segment_size != 0 && seg_off >= segment_size &&
+		seg_id < (uint32_t) INT_MAX)
+	{
+		seg_id++;
+		seg_off = 0;
+	}
 	if (ps_manifest_set_flush_watermark(s->id, seg_id, seg_off) != 0)
 	{
 		s->coverage_broken = 1;
@@ -22302,8 +22316,13 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 		*outcome = PS_APPEND_REFUSED_INVALID;
 		return -1;
 	}
-	admission_seq = admission_seq_alloc();
 	s = shard_for(key);
+	if (s->seg_write_poisoned)
+	{
+		*outcome = PS_APPEND_IO_FAILED;
+		return -1;
+	}
+	admission_seq = admission_seq_alloc();
 	if (admission_seq != 0 && key->klass == PS_KLASS_RELATION &&
 		__atomic_load_n(&prune_diagnostic_windows, __ATOMIC_ACQUIRE) != 0)
 		__atomic_fetch_add(&s->prune_relation_page_admissions, 1, __ATOMIC_ACQ_REL);
@@ -22964,6 +22983,115 @@ append_page_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 
 #define PS_WRITEV_BATCH_MAX 32u
 
+/*
+ * Clean up or invalidate any bytes persisted by a failed ps_writev_batch()
+ * seg_write() before returning -1, so a later shorter write cannot reuse the
+ * cursor and leave surviving records from the failed batch visible to recovery.
+ *
+ * Caller holds shard s's write lock; buf has at least write_len bytes.
+ */
+static void
+ps_writev_rollback_tail(Shard *s, int prev_seg, uint64_t prev_off,
+						int target_seg, uint64_t target_off,
+						unsigned char *buf, uint32_t write_len)
+{
+	int64_t		seg_bytes = -1;
+
+	/* Path A: physical truncation + durability via seg_truncate(). */
+	if (ps_storage->seg_truncate != NULL)
+	{
+		errno = 0;
+		if (ps_storage->seg_truncate(s->id, target_seg, target_off) == 0)
+		{
+			/*
+			 * The failed-batch tail is physically gone and fsynced (along with
+			 * the store directory when target_off == 0).  target_seg exists as
+			 * a gap-free file of exact length target_off, so reusing the cursor
+			 * cannot expose any failed-batch bytes.
+			 */
+			s->cur_seg = target_seg;
+			s->cur_off = target_off;
+			return;
+		}
+		if (errno == ENOENT)
+		{
+			if (target_off == 0)
+			{
+				/* Path B: new segment was never created; restore prior cursor
+				 * so the next write retries target_seg without a gap. */
+				s->cur_seg = prev_seg;
+				s->cur_off = prev_off;
+				return;
+			}
+			/* target_off > 0 && ENOENT: active segment vanished -- fail closed. */
+			goto fail_closed;
+		}
+		/* Non-ENOENT seg_truncate failure: fall through to Path C. */
+	}
+
+	/* Path C: seg_truncate unavailable or failed; inspect physical length. */
+	if (ps_storage->seg_size == NULL)
+		goto fail_closed;
+
+	errno = 0;
+	seg_bytes = ps_storage->seg_size(s->id, target_seg);
+	if (seg_bytes < 0)
+	{
+		if (target_off == 0 && errno == ENOENT)
+		{
+			/* Path B (no seg_truncate): segment was never created. */
+			s->cur_seg = prev_seg;
+			s->cur_off = prev_off;
+			return;
+		}
+		goto fail_closed;
+	}
+	if ((uint64_t) seg_bytes < target_off)
+		goto fail_closed;
+	if ((uint64_t) seg_bytes == target_off)
+	{
+		/* Nothing past target_off exists on disk; safe to keep cursor. */
+		s->cur_seg = target_seg;
+		s->cur_off = target_off;
+		return;
+	}
+
+	/*
+	 * Bytes exist past target_off.  Zero the entire region this failed batch
+	 * could have written (clamped to the physical tail so we never extend a
+	 * POSIX file and never touch beyond write_len on preallocated SPDK
+	 * regions), make it durable when sync() is safe under a single shard lock,
+	 * and mandatorily retire target_seg so no subsequent write can reuse
+	 * target_off.
+	 */
+	{
+		uint64_t	tail_bytes = (uint64_t) seg_bytes - target_off;
+		uint32_t	zero_len = tail_bytes < write_len ?
+			(uint32_t) tail_bytes : write_len;
+
+		memset(buf, 0, zero_len);
+		if (ps_storage->seg_write(s->id, target_seg, target_off,
+								  buf, zero_len) != 0)
+			goto fail_closed;
+		if (!ps_storage->sync_needs_write_lock && ps_storage->sync != NULL &&
+			ps_storage->sync() != 0)
+			goto fail_closed;
+		s->cur_seg = target_seg;
+		s->cur_off = segment_size;
+		return;
+	}
+
+fail_closed:
+	/*
+	 * Path D: unrecoverable rollback/invalidation failure.  Retire target_seg
+	 * and poison this shard so subsequent writes fail closed until reopen
+	 * instead of diverging live state from recovery.
+	 */
+	s->cur_seg = target_seg;
+	s->cur_off = segment_size;
+	s->seg_write_poisoned = 1;
+}
+
 int
 ps_writev_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
 				const unsigned char *pages, uint32_t nblocks,
@@ -22986,6 +23114,13 @@ ps_writev_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
 			*reason_out = PS_ARTIFACT_REFUSE_INVALID;
 		return -1;
 	}
+	s = shard_for(key);
+	if (s->seg_write_poisoned)
+	{
+		if (reason_out)
+			*reason_out = PS_ARTIFACT_REFUSE_STORE_RECORD;
+		return -1;
+	}
 	if (key->klass != PS_KLASS_RELATION || seg_write_coalesce_disabled)
 	{
 		for (i = 0; i < nblocks; i++)
@@ -23002,7 +23137,6 @@ ps_writev_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
 		return 0;
 	}
 
-	s = shard_for(key);
 	ps_lock_map_rd();
 	if (timeline_has_parent(timeline))
 	{
@@ -23067,6 +23201,8 @@ ps_writev_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
 		max_batch = nblocks - i;
 		if (max_batch > PS_WRITEV_BATCH_MAX)
 			max_batch = PS_WRITEV_BATCH_MAX;
+		if (reclen > 0 && (uint64_t) UINT32_MAX / reclen < max_batch)
+			max_batch = (uint32_t) ((uint64_t) UINT32_MAX / reclen);
 		seg_avail = (segment_size - target_off) / reclen;
 		if (seg_avail < max_batch)
 			max_batch = (uint32_t) seg_avail;
@@ -23171,19 +23307,29 @@ ps_writev_batch(uint32_t timeline, const PsKey *key, uint32_t start_block,
 		}
 
 		/* Phase 2: single contiguous durable seg_write().  If this fails,
-		 * zero index/memtable/fork_meta mutations have taken place. */
-		s->cur_seg = target_seg;
-		s->cur_off = target_off;
-		if (__atomic_load_n(&prune_diagnostic_windows, __ATOMIC_ACQUIRE) != 0)
-			__atomic_fetch_add(&s->prune_relation_page_admissions, batch_n, __ATOMIC_ACQ_REL);
-		if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
-								  buf, (size_t) batch_n * (size_t) reclen) != 0)
+		 * zero index/memtable/fork_meta mutations have taken place; roll back
+		 * or invalidate any persisted tail before exposing the cursor again. */
 		{
-			if (reason_out)
-				*reason_out = PS_ARTIFACT_REFUSE_STORE_RECORD;
-			if (out_failed_idx)
-				*out_failed_idx = i;
-			return -1;
+			int			prev_seg = s->cur_seg;
+			uint64_t	prev_off = s->cur_off;
+			uint32_t	write_len = (uint32_t) ((uint64_t) batch_n * reclen);
+
+			s->cur_seg = target_seg;
+			s->cur_off = target_off;
+			if (__atomic_load_n(&prune_diagnostic_windows, __ATOMIC_ACQUIRE) != 0)
+				__atomic_fetch_add(&s->prune_relation_page_admissions, batch_n, __ATOMIC_ACQ_REL);
+			if (ps_storage->seg_write(s->id, s->cur_seg, s->cur_off,
+									  buf, write_len) != 0)
+			{
+				ps_writev_rollback_tail(s, prev_seg, prev_off,
+										target_seg, target_off,
+										buf, write_len);
+				if (reason_out)
+					*reason_out = PS_ARTIFACT_REFUSE_STORE_RECORD;
+				if (out_failed_idx)
+					*out_failed_idx = i;
+				return -1;
+			}
 		}
 
 		/* Phase 3: commit all batch_n pages into indexes, memtable, fork meta. */
@@ -31547,6 +31693,7 @@ ps_core_close_impl(void)
 			ps_memtable_destroy(s->memtable);
 			s->memtable = NULL;
 		}
+		s->seg_write_poisoned = 0;
 	}
 
 	ps_pgcache_free();
@@ -33882,6 +34029,7 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 		g_shards[i].gc_storage_error = 0;
 		g_shards[i].gc_debt_unavailable =
 			page_reclaim_high_water_bytes == 0;
+		g_shards[i].seg_write_poisoned = 0;
 		g_shards[i].coverage_broken = 0;
 		g_shards[i].flush_watermark_valid = 0;
 		if (use_layers && ps_manifest_get_flush_watermark(i, &watermark))

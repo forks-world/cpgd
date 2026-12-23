@@ -289,6 +289,57 @@ main(void)
 		active_write_token_test();
 		pinned_eviction_test();
 	}
+	{
+		uint64_t	t0 = 0,
+					t1 = 0,
+					t2 = 0,
+					t3 = 0,
+					t4 = 0;
+		uint32_t	want[16],
+					prefix[8];
+
+		/* Missing segment: ENOENT, must not create the file, updates token. */
+		check(PsStoragePosix.seg_change_token(0, 9999, &t0) == 0,
+			  "seg_truncate missing: initial token");
+		errno = 0;
+		check(PsStoragePosix.seg_truncate(0, 9999, 0) != 0 && errno == ENOENT,
+			  "seg_truncate missing segment returns -1 with ENOENT");
+		errno = 0;
+		check(PsStoragePosix.seg_size(0, 9999) < 0 && errno == ENOENT,
+			  "seg_truncate missing segment does not create the file");
+		check(PsStoragePosix.seg_change_token(0, 9999, &t1) == 0 && t1 != t0,
+			  "seg_truncate missing segment advances seg_change_token");
+
+		/* Invalid negative segment id. */
+		errno = 0;
+		check(PsStoragePosix.seg_truncate(0, -1, 0) != 0 && errno == EINVAL,
+			  "seg_truncate rejects negative segment id with EINVAL");
+
+		/* Shrink-only contract: never extend, shrink preserves prefix, 0-byte preserved. */
+		payload(want, 0, 9998);
+		check(PsStoragePosix.seg_write(0, 9998, 0, want, sizeof(want)) == 0 &&
+			  PsStoragePosix.seg_size(0, 9998) == (int64_t) sizeof(want) &&
+			  PsStoragePosix.seg_change_token(0, 9998, &t1) == 0,
+			  "seg_truncate setup writes 64-byte segment");
+		errno = 0;
+		check(PsStoragePosix.seg_truncate(0, 9998, sizeof(want) + 16) != 0 &&
+			  errno == EINVAL &&
+			  PsStoragePosix.seg_size(0, 9998) == (int64_t) sizeof(want) &&
+			  PsStoragePosix.seg_change_token(0, 9998, &t2) == 0 && t2 != t1,
+			  "seg_truncate refuses to extend (EINVAL), leaves size unchanged, updates token");
+		check(PsStoragePosix.seg_truncate(0, 9998, sizeof(prefix)) == 0 &&
+			  PsStoragePosix.seg_size(0, 9998) == (int64_t) sizeof(prefix) &&
+			  PsStoragePosix.seg_read(0, 9998, 0, prefix, sizeof(prefix)) == 0 &&
+			  memcmp(prefix, want, sizeof(prefix)) == 0 &&
+			  PsStoragePosix.seg_change_token(0, 9998, &t3) == 0 && t3 != t2,
+			  "seg_truncate shrinks to non-zero length, preserves prefix, updates token");
+		check(PsStoragePosix.seg_truncate(0, 9998, 0) == 0 &&
+			  PsStoragePosix.seg_size(0, 9998) == 0 &&
+			  PsStoragePosix.seg_change_token(0, 9998, &t4) == 0 && t4 != t3,
+			  "seg_truncate to 0 preserves 0-byte file on disk and updates token");
+		check(PsStoragePosix.seg_remove(0, 9998) == 0,
+			  "seg_truncate cleanup removes temporary test segment");
+	}
 	PsStoragePosix.close();
 	{
 		uint64_t before = 0, after = 0;
